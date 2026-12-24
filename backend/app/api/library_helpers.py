@@ -6,6 +6,8 @@ from datetime import datetime
 
 from backend.app.extensions import db
 from backend.app.models import History, LibraryMovieMembership, LibrarySource, Movie, MediaResource
+from backend.app.services.mcp_scopes import HISTORY_SYNC, request_allows_scope
+from backend.app.services.resource_visibility import personal_resource_filter
 from backend.app.services.user_access import apply_current_user_movie_visibility_filter
 from backend.app.services.user_access import current_user_id_for_personal_data
 from backend.app.utils.genres import get_genre_query_terms, normalize_genres
@@ -245,6 +247,7 @@ def apply_movie_filters(query, genre=None, keyword=None, country=None, year_para
         keyword_like = f"%{keyword}%"
         resource_match = db.session.query(MediaResource.id).filter(
             MediaResource.movie_id == Movie.id,
+            personal_resource_filter(),
             db.or_(
                 MediaResource.filename.like(keyword_like),
                 MediaResource.path.like(keyword_like),
@@ -335,7 +338,7 @@ def _safe_progress_ratio(history_record):
 
 
 def _get_recent_history_by_movie(movie_ids):
-    if not movie_ids:
+    if not movie_ids or not request_allows_scope(HISTORY_SYNC):
         return {}
 
     query = (
@@ -879,8 +882,11 @@ def build_movie_list_query(
 
     if needs_attention is not None:
         if needs_attention:
+            visibility_status = db.func.coalesce(Movie.catalog_visibility_status, Movie.CATALOG_VISIBILITY_AUTO)
             query = query.filter(
+                visibility_status != Movie.CATALOG_VISIBILITY_HIDDEN,
                 db.or_(
+                    visibility_status == Movie.CATALOG_VISIBILITY_PENDING_REVIEW,
                     Movie.scraper_source.is_(None),
                     Movie.scraper_source == "",
                     db.func.upper(Movie.scraper_source).notin_(list(Movie.get_metadata_non_attention_sources())),

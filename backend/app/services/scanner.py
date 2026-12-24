@@ -183,13 +183,14 @@ class CyberScanner:
 
     def _finish_scan_session(self):
         with self._status_lock:
-            started_at = self._progress_state.get("started_at")
-            skipped_dirs = self._progress_state.get("skipped_dirs", 0)
-            recent_errors = list(self._progress_state.get("recent_errors", []))
-            self._progress_state = self._build_progress_state()
-            self._progress_state["started_at"] = started_at
-            self._progress_state["skipped_dirs"] = skipped_dirs
-            self._progress_state["recent_errors"] = recent_errors
+            # Keep the last summary visible until the next session starts.
+            self._progress_state.update({
+                "status": "idle",
+                "phase": "idle",
+                "current_item": "",
+                "current_file": "",
+                "active_items": {},
+            })
             self._touch_progress_locked()
             self.scan_status = self._snapshot_progress_state(self._progress_state)
         self._stop_status_reporter()

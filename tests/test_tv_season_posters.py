@@ -77,8 +77,37 @@ class TVSeasonPosterTests(unittest.TestCase):
         self.assertEqual(1, payload["season_cards"][0]["season"])
         self.assertEqual("https://image.tmdb.org/t/p/w500/season-1.jpg", payload["season_cards"][0]["poster_url"])
         self.assertTrue(payload["season_cards"][0]["has_distinct_poster"])
+        for card in payload["season_cards"]:
+            season = card["season"]
+            self.assertEqual(f"/api/v1/movies/{movie.id}/seasons/{season}/images/poster", card["poster_asset_url"])
+            self.assertEqual([f"https://image.tmdb.org/t/p/w500/season-{season}.jpg"], card["poster_asset_fallback_urls"])
         self.assertEqual(12, payload["season_cards"][0]["episode_count"])
         self.assertEqual(1, payload["season_cards"][0]["available_episode_count"])
+
+    def test_season_cards_reuse_series_asset_for_missing_or_identical_poster(self):
+        movie = Movie(
+            tmdb_id="tv/shared-poster",
+            title="Shared poster",
+            cover="https://image.tmdb.org/t/p/w500/shared.jpg",
+        )
+        db.session.add(movie)
+        db.session.flush()
+        db.session.add_all([
+            MovieSeasonMetadata(movie_id=movie.id, season=2, poster=movie.cover),
+            MediaResource(movie_id=movie.id, path="show/s1e01.mkv", filename="s1e01.mkv", season=1, episode=1),
+            MediaResource(movie_id=movie.id, path="show/s2e01.mkv", filename="s2e01.mkv", season=2, episode=1),
+        ])
+        db.session.commit()
+        self.app.config["IMAGE_ASSET_PUBLIC_BASE_URL"] = "https://assets.example.test"
+
+        payload = movie.to_simple_dict()
+
+        self.assertEqual(["movie_fallback", "season"], [card["poster_source"] for card in payload["season_cards"]])
+        for card in payload["season_cards"]:
+            self.assertEqual(movie.cover, card["poster_url"])
+            self.assertFalse(card["has_distinct_poster"])
+            self.assertEqual(payload["poster_asset_url"], card["poster_asset_url"])
+            self.assertEqual(payload["poster_asset_fallback_urls"], card["poster_asset_fallback_urls"])
 
     def test_match_syncs_season_metadata_and_seasons_endpoint_returns_posters(self):
         movie = Movie(
@@ -118,6 +147,9 @@ class TVSeasonPosterTests(unittest.TestCase):
             "actors": ["甲"],
             "country": "JP",
             "scraper_source": "TMDB",
+            "series_status": "Returning Series",
+            "in_production": True,
+            "next_episode_to_air": {"season_number": 2, "episode_number": 2, "air_date": "2025-01-08", "name": None},
             "season_metadata": [
                 {
                     "season": 1,
@@ -152,6 +184,9 @@ class TVSeasonPosterTests(unittest.TestCase):
         refreshed = db.session.get(Movie, movie.id)
         seasons = MovieSeasonMetadata.query.filter_by(movie_id=movie.id).order_by(MovieSeasonMetadata.season.asc()).all()
         self.assertEqual("tv/67954", refreshed.tmdb_id)
+        self.assertEqual("Returning Series", refreshed.series_status)
+        self.assertTrue(refreshed.in_production)
+        self.assertEqual(tmdb_payload["next_episode_to_air"], refreshed.next_episode_to_air)
         self.assertEqual([1, 2], [item.season for item in seasons])
         self.assertEqual("https://image.tmdb.org/t/p/w500/season-1.jpg", seasons[0].poster)
 
@@ -176,6 +211,14 @@ class TVSeasonPosterTests(unittest.TestCase):
         seasons_payload = seasons_response.get_json()["data"]
         self.assertEqual(2, len(seasons_payload["items"]))
         self.assertEqual("https://image.tmdb.org/t/p/w500/season-1.jpg", seasons_payload["items"][0]["poster_url"])
+        self.assertEqual(
+            f"/api/v1/movies/{movie.id}/seasons/1/images/poster",
+            seasons_payload["items"][0]["poster_asset_url"],
+        )
+        self.assertEqual(
+            ["https://image.tmdb.org/t/p/w500/season-1.jpg"],
+            seasons_payload["items"][0]["poster_asset_fallback_urls"],
+        )
         self.assertEqual(2, seasons_payload["summary"]["season_metadata_count"])
         self.assertEqual("needs_attention", seasons_payload["summary"]["episode_diagnostics"]["status"])
         self.assertEqual([1, 2], seasons_payload["summary"]["episode_diagnostics"]["seasons_needing_attention"])

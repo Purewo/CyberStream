@@ -11,7 +11,7 @@ import re
 import io
 import json
 import requests
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 BASE = "https://subhd.tv"
@@ -55,7 +55,7 @@ def search_subtitle(keyword: str, session: requests.Session | None = None) -> li
     url = f"{BASE}/search/{quote(keyword)}"
     r = s.get(url, timeout=30)
     if r.status_code >= 400:
-        return []
+        raise RuntimeError(f"SubHD search returned HTTP {r.status_code}")
 
     soup = BeautifulSoup(r.text, "lxml")
     results: list[dict] = []
@@ -253,6 +253,49 @@ def _read_response_content(response: requests.Response, max_bytes: int | None = 
     return b"".join(chunks), False
 
 
+def _prepare_download(session, sub_hash):
+    """Create a fresh temporary page and keep its SID and Referer together."""
+    detail_url = f"{BASE}/a/{sub_hash}"
+    detail = session.get(detail_url, timeout=30)
+    if detail.status_code >= 400:
+        return {"success": False, "reason": f"detail_http_{detail.status_code}"}
+    response = session.post(
+        f"{BASE}/api/sub/prepare-download",
+        json={"sid": sub_hash},
+        headers={
+            "Referer": detail_url,
+            "Origin": BASE,
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+        },
+        timeout=30,
+    )
+    if response.status_code >= 400:
+        return {"success": False, "reason": f"prepare_http_{response.status_code}"}
+    try:
+        payload = response.json()
+    except ValueError:
+        return {"success": False, "reason": "prepare_invalid_json"}
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        return {"success": False, "reason": "prepare_rejected"}
+
+    # Only follow a provider-owned download page, never an arbitrary returned URL.
+    path = payload.get("url")
+    if not isinstance(path, str) or not re.fullmatch(r"/down/[A-Za-z0-9_-][A-Za-z0-9_.-]*", path):
+        return {"success": False, "reason": "prepare_invalid_url"}
+    page_url = urljoin(BASE, path)
+    page = session.get(
+        page_url, headers={"Referer": detail_url}, timeout=30, allow_redirects=False,
+    )
+    if page.status_code != 200:
+        return {"success": False, "reason": f"download_page_http_{page.status_code}"}
+    button = BeautifulSoup(page.text, "lxml").select_one("button.down[sid]")
+    sid = button.get("sid", "").strip() if button else ""
+    if not sid:
+        return {"success": False, "reason": "download_page_sid_missing"}
+    return {"success": True, "sid": sid, "page_url": page_url}
+
+
 def download_subtitle(
     sub_hash: str,
     session: requests.Session | None = None,
@@ -267,12 +310,11 @@ def download_subtitle(
     """
     s = session or make_session()
 
-    # 访问详情页和下载页
-    s.get(f"{BASE}/a/{sub_hash}", timeout=30)
-    r = s.get(f"{BASE}/down/{sub_hash}", timeout=30)
-    soup = BeautifulSoup(r.text, "lxml")
-    btn = soup.find("button", class_="down")
-    sid = btn.get("sid", sub_hash) if btn else sub_hash
+    prepared = _prepare_download(s, sub_hash)
+    if not prepared["success"]:
+        return {**prepared, "attempts": 0}
+    sid = prepared["sid"]
+    page_url = prepared["page_url"]
 
     cap = ""
     for attempt in range(max_retries):
@@ -281,7 +323,7 @@ def download_subtitle(
             json={"sid": sid, "cap": cap},
             headers={
                 "Content-Type": "application/json",
-                "Referer": f"{BASE}/down/{sub_hash}",
+                "Referer": page_url,
                 "Origin": BASE,
             },
             timeout=30,
@@ -295,23 +337,34 @@ def download_subtitle(
                 "attempts": attempt + 1,
             }
 
+        if r2.status_code >= 400:
+            return {"success": False, "reason": f"api_http_{r2.status_code}", "attempts": attempt + 1}
+        if not isinstance(data, dict):
+            return {"success": False, "reason": "invalid_api_response", "attempts": attempt + 1}
+
         if data.get("success") and data.get("pass"):
-            url = data["url"]
+            url = data.get("url")
+            if not isinstance(url, str) or urlsplit(url).scheme not in {"http", "https"}:
+                return {"success": False, "reason": "download_url_missing", "attempts": attempt + 1}
             r3 = s.get(url, timeout=30, stream=True)
             if r3.status_code >= 400:
+                r3.close()
                 return {
                     "success": False,
                     "reason": f"download_http_{r3.status_code}",
                     "attempts": attempt + 1,
                 }
-            content, too_large = _read_response_content(r3, max_bytes=max_bytes)
+            try:
+                content, too_large = _read_response_content(r3, max_bytes=max_bytes)
+            finally:
+                r3.close()
             if too_large:
                 return {
                     "success": False,
                     "reason": "download_too_large",
                     "attempts": attempt + 1,
                 }
-            ext = url.split(".")[-1]
+            ext = urlsplit(url).path.rsplit(".", 1)[-1]
             return {
                 "success": True,
                 "url": url,
@@ -320,8 +373,11 @@ def download_subtitle(
                 "attempts": attempt + 1,
             }
 
+        message = str(data.get("msg") or "")
+        if "失效" in message or "expired" in message.lower():
+            return {"success": False, "reason": "download_page_expired", "attempts": attempt + 1}
         if data.get("pass") is False:
-            svg = data.get("msg", "")
+            svg = message
             if "<svg" in svg:
                 cap = ocr_svg(svg)
                 continue

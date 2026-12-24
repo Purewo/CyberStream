@@ -36,34 +36,77 @@ def _safe_positive_int(value):
 
 
 def _aired_episode_count_for_season(season, data, today=None):
-    episode_count = _safe_positive_int(season.get('episode_count'))
-    if not episode_count:
-        return None
-
-    season_number = _safe_positive_int(season.get('season_number'))
-    if not season_number:
-        return None
-
     today = today or date.today()
     season_air_date = _parse_tmdb_date(season.get('air_date'))
     if season_air_date and season_air_date > today:
         return 0
+    if season.get('episode_count') == 0:
+        return 0
+    episode_count = _safe_positive_int(season.get('episode_count'))
+    season_number = season.get('season_number')
+    if episode_count is None:
+        return None
 
-    last_episode = data.get('last_episode_to_air') if isinstance(data, dict) else None
-    if isinstance(last_episode, dict):
-        last_season = _safe_positive_int(last_episode.get('season_number'))
-        last_episode_number = _safe_positive_int(last_episode.get('episode_number'))
-        if last_season:
-            if season_number < last_season:
-                return episode_count
-            if season_number == last_season and last_episode_number is not None:
-                return min(last_episode_number, episode_count)
+    last_episode = _episode_airing_info(data.get('last_episode_to_air'))
+    next_episode = _episode_airing_info(data.get('next_episode_to_air'))
+    limit = episode_count
+    if next_episode and next_episode["season_number"] == season_number:
+        next_date = _parse_tmdb_date(next_episode["air_date"])
+        if next_date and next_date > today:
+            limit = min(next_episode["episode_number"] - 1, episode_count)
+            if limit == 0:
+                return 0
+    if last_episode:
+        last_date = _parse_tmdb_date(last_episode["air_date"])
+        if last_date and last_date <= today:
+            if last_episode["season_number"] == season_number:
+                return min(last_episode["episode_number"], limit)
+            if 0 < season_number < last_episode["season_number"]:
+                return limit
 
     if season_air_date and season_air_date <= today:
-        return episode_count
+        return min(1, limit)
 
     return None
 
+
+def _episode_airing_info(episode):
+    if not isinstance(episode, dict):
+        return None
+    number = _safe_positive_int(episode.get('episode_number'))
+    season = episode.get('season_number')
+    if type(season) is not int or season < 0 or number is None:
+        return None
+    air_date = _parse_tmdb_date(episode.get('air_date'))
+    return {
+        "season_number": season,
+        "episode_number": number,
+        "air_date": air_date.isoformat() if air_date else None,
+        "name": episode.get('name') if isinstance(episode.get('name'), str) else None,
+    }
+
+
+def _tv_airing_metadata(data, today):
+    seasons = []
+    for season in data.get('seasons') or []:
+        season_number = season.get('season_number')
+        if type(season_number) is not int or season_number < 0:
+            continue
+        seasons.append({
+            "season": season_number,
+            "title": (season.get('name') or '').strip() or None,
+            "overview": (season.get('overview') or '').strip() or None,
+            "air_date": season.get('air_date') or None,
+            "poster": config.TMDB_IMAGE_BASE + season['poster_path'] if season.get('poster_path') else "",
+            "episode_count": season.get('episode_count'),
+            "aired_episode_count": _aired_episode_count_for_season(season, data, today),
+        })
+    return {
+        "series_status": data.get('status'),
+        "in_production": data.get('in_production') if isinstance(data.get('in_production'), bool) else None,
+        "next_episode_to_air": _episode_airing_info(data.get('next_episode_to_air')),
+        "season_metadata": seasons,
+    }
 
 def _tmdb_ipv4_gai_family():
     return socket.AF_INET
@@ -226,7 +269,7 @@ class TMDBScraper:
 
     def _normalize_compare_text(self, value):
         text = re.sub(r'\s+', ' ', (value or '').strip().lower())
-        text = re.sub(r'[-_.:]+', ' ', text)
+        text = re.sub(r"[-_.:!?！？：，,;；'‘’\"“”·…。、—（）()《》]+", " ", text)
         text = re.sub(r'\s+', ' ', text)
         return text.strip()
 
@@ -329,7 +372,7 @@ class TMDBScraper:
 
         title_exact = candidate_title == normalized_query
         original_exact = candidate_original == normalized_query
-        if strict and not (title_exact or original_exact):
+        if strict and (not normalized_query or not (title_exact or original_exact)):
             return None
         if strict and year and result_year != year:
             return None
@@ -535,23 +578,24 @@ class TMDBScraper:
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
 
-    def _get(self, url, params=None):
+    def _get(self, url, params=None, *, attempts=3, timeout=10):
         if not config.TMDB_TOKEN:
             logger.warning("TMDB_TOKEN is not configured; skipping TMDB request url=%s", url)
             return None
         self.refresh_runtime_config(reset_session=False)
 
-        for _ in range(3):
+        for attempt in range(attempts):
             family = None if self.proxies else self._pick_dns_family(url)
             try:
-                response = self._session_get(url, params=params, family=family)
+                response = self._session_get(url, params=params, family=family, timeout=timeout)
                 response.raise_for_status()
                 return response.json()
             except Exception as e:
                 if family:
                     self._clear_dns_family_cache(url, family=family)
-                logger.warning("TMDB request failed url=%s attempt=%s error=%s", url, _ + 1, e)
-                time.sleep(1)
+                logger.warning("TMDB request failed url=%s attempt=%s error=%s", url, attempt + 1, e)
+                if attempt + 1 < attempts:
+                    time.sleep(1)
         return None
 
     def search_movie(self, query, year=None, strict=False, media_type_hint=None):
@@ -734,6 +778,39 @@ class TMDBScraper:
             merged['created_by'] = fallback.get('created_by')
         return merged
 
+    def get_tv_airing_metadata(self, tmdb_combined_id, today):
+        if not re.fullmatch(r"tv/[0-9]+", tmdb_combined_id):
+            return None
+        url = f"https://api.themoviedb.org/3/{tmdb_combined_id}"
+        options = {"attempts": 1, "timeout": 4}
+        params = {"language": "zh-CN"}
+        data = self._get(url, params, **options)
+        if not isinstance(data, dict) or not isinstance(data.get('seasons'), list):
+            return None
+        metadata = _tv_airing_metadata(data, today)
+        for season in metadata["season_metadata"]:
+            season_air_date = _parse_tmdb_date(season["air_date"])
+            if season_air_date and season_air_date > today:
+                season["episode_air_dates"] = {}
+                continue
+            if season["episode_count"] == 0:
+                season["episode_air_dates"] = {}
+                continue
+            detail = self._get(f"{url}/season/{season['season']}", params, **options)
+            if not isinstance(detail, dict) or not isinstance(detail.get('episodes'), list):
+                return None
+            dates = {}
+            for episode in detail["episodes"]:
+                number = _safe_positive_int(episode.get('episode_number'))
+                if number:
+                    air_date = _parse_tmdb_date(episode.get('air_date'))
+                    dates[str(number)] = air_date.isoformat() if air_date else None
+            season["episode_air_dates"] = dates
+            season["aired_episode_count"] = sum(
+                bool(air_date and air_date <= today.isoformat()) for air_date in dates.values()
+            )
+        return metadata
+
     def get_movie_details(self, tmdb_combined_id):
         try:
             media_type, tmdb_id = tmdb_combined_id.split('/')
@@ -758,8 +835,8 @@ class TMDBScraper:
 
         title = data.get('title') or data.get('name')
         original_title = data.get('original_title') or data.get('original_name')
-        date = data.get('release_date') or data.get('first_air_date')
-        year = int(date[:4]) if date and date[:4].isdigit() else None
+        release_date = data.get('release_date') or data.get('first_air_date')
+        year = int(release_date[:4]) if release_date and release_date[:4].isdigit() else None
 
         cast = []
         if 'credits' in data and 'cast' in data['credits']:
@@ -777,26 +854,7 @@ class TMDBScraper:
         genres = normalize_tmdb_genres(data.get('genres', []))
         countries = [c['name'] for c in data.get('production_countries', [])]
         country_str = countries[0] if countries else "Unknown"
-        season_metadata = []
-        if media_type == 'tv':
-            for season in data.get('seasons', []) or []:
-                season_number = season.get('season_number')
-                try:
-                    season_number = int(season_number)
-                except (TypeError, ValueError):
-                    continue
-                if season_number <= 0:
-                    continue
-
-                season_metadata.append({
-                    "season": season_number,
-                    "title": (season.get('name') or '').strip() or None,
-                    "overview": (season.get('overview') or '').strip() or None,
-                    "air_date": season.get('air_date') or None,
-                    "poster": config.TMDB_IMAGE_BASE + season.get('poster_path') if season.get('poster_path') else "",
-                    "episode_count": season.get('episode_count'),
-                    "aired_episode_count": _aired_episode_count_for_season(season, data),
-                })
+        airing_metadata = _tv_airing_metadata(data, date.today()) if media_type == 'tv' else {"season_metadata": []}
 
         return {
             "tmdb_id": tmdb_combined_id,
@@ -813,7 +871,7 @@ class TMDBScraper:
             "actors": cast,
             "country": country_str,
             "scraper_source": "TMDB",
-            "season_metadata": season_metadata,
+            **airing_metadata,
         }
 
 scraper = TMDBScraper()

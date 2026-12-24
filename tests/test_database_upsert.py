@@ -193,6 +193,77 @@ class DatabaseUpsertTests(unittest.TestCase):
         self.assertEqual("pending_review", visibility["effective_status"])
         self.assertFalse(visibility["is_visible"])
 
+    def _upsert_fallback(self, number=8810, confidence=0.95, hint=1981, **changes):
+        metadata = {
+            "tmdb_id": f"movie/{number}",
+            "title": "Mad Max 2",
+            "year": 1981,
+            "cover": "poster",
+            "scraper_source": "TMDB",
+            **changes,
+        }
+        path = f"movies/{number}/Mad.Max.2.The.Road.Warrior.1981.mkv"
+        result = MovieDatabaseAdapter().upsert_movie(
+            metadata,
+            {
+                "path": path,
+                "tech_specs": {
+                    "size": 100,
+                    "metadata_trace": {"confidence": "high", "scrape_layer": "fallback"},
+                },
+                "analysis": {
+                    "path_cleaning": {"year_hint": hint},
+                    "scraping": {"confidence": confidence},
+                },
+                "season": None,
+                "episode": None,
+                "label": "Movie",
+            },
+            self.source.id,
+        )
+        self.assertEqual("Saved", result["msg"])
+        resource = MediaResource.query.filter_by(source_id=self.source.id, path=path).one()
+        return db.session.get(Movie, resource.movie_id)
+
+    def test_external_fallback_stays_visible_with_workbench_diagnostic(self):
+        movie = self._upsert_fallback()
+        self.assertIn("fallback_pipeline_match", [issue["code"] for issue in movie.get_metadata_issues()])
+        self.assertEqual(Movie.CATALOG_VISIBILITY_AUTO, movie.catalog_visibility_status)
+        self.assertTrue(movie.get_catalog_visibility_state()["is_visible"])
+        movie.tmdb_id = ""
+        self.assertTrue(movie.should_enter_pending_review())
+
+    def test_external_fallback_accepts_confidence_and_year_boundaries(self):
+        movie = self._upsert_fallback(confidence="0.75", hint="1982")
+        self.assertEqual(Movie.CATALOG_VISIBILITY_AUTO, movie.catalog_visibility_status)
+
+    def test_fallback_source_does_not_force_pending_status(self):
+        movie = self._upsert_fallback(scraper_source="TMDB_FALLBACK")
+        self.assertEqual(Movie.CATALOG_VISIBILITY_AUTO, movie.catalog_visibility_status)
+
+    def test_another_resource_with_year_conflict_blocks_fallback_exception(self):
+        movie = self._upsert_fallback()
+        db.session.add(MediaResource(
+            movie_id=movie.id, source_id=self.source.id, path="movies/other.mkv",
+            tech_specs={
+                "metadata_trace": {"confidence": "high", "scrape_layer": "structured"},
+                "analysis": {"path_cleaning": {"year_hint": 1984}},
+            },
+        ))
+        db.session.flush()
+        self.assertTrue(movie.should_enter_pending_review())
+
+    def test_suspicious_fallback_still_requires_review(self):
+        cases = [
+            {"cover": ""}, {"year": None}, {"year": 0},
+            {"confidence": 0.749}, {"hint": 1979}, {"hint": "1983"},
+            {"scraper_source": "LOCAL_FALLBACK"}, {"scraper_source": "LOCAL_ORPHAN"},
+        ]
+        for number, changes in enumerate(cases, start=9000):
+            with self.subTest(changes=changes):
+                movie = self._upsert_fallback(number, **changes)
+                self.assertEqual(Movie.CATALOG_VISIBILITY_PENDING_REVIEW, movie.catalog_visibility_status)
+
     def test_high_confidence_new_upsert_keeps_auto_visibility(self):
         adapter = MovieDatabaseAdapter()
 

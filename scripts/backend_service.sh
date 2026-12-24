@@ -3,6 +3,28 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${CYBER_BACKEND_ENV_FILE:-"$PROJECT_ROOT/.env.local"}"
+SYSTEMD_UNIT="cyberstream-backend.service"
+
+# Use the installed system service for all lifecycle operations. Only systemd
+# calls `run`, which stays in the foreground so its process can be supervised.
+if [[ "${1:-status}" != "run" ]] && command -v systemctl >/dev/null 2>&1 \
+  && [[ "$(systemctl show "$SYSTEMD_UNIT" --property=LoadState --value 2>/dev/null)" == "loaded" ]]; then
+  case "${1:-status}" in
+    start|stop|restart)
+      if [[ "$EUID" -eq 0 ]]; then
+        exec systemctl "$1" "$SYSTEMD_UNIT"
+      fi
+      exec sudo systemctl "$1" "$SYSTEMD_UNIT"
+      ;;
+    status)
+      exec systemctl --no-pager --full status "$SYSTEMD_UNIT"
+      ;;
+    *)
+      echo "usage: $0 {start|stop|restart|status|run}" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 load_env() {
   if [[ -f "$ENV_FILE" ]]; then
@@ -58,15 +80,7 @@ status() {
   return 3
 }
 
-start() {
-  local existing_pid
-  existing_pid="$(pid_from_port || true)"
-  if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
-    echo "backend already running pid=$existing_pid port=$PORT"
-    echo "$existing_pid" > "$PID_FILE"
-    return 0
-  fi
-
+run() {
   if [[ ! -x "$PYTHON_BIN" ]]; then
     echo "python not found or not executable: $PYTHON_BIN" >&2
     return 1
@@ -87,22 +101,34 @@ start() {
       echo "gunicorn not found or not executable: $GUNICORN_BIN" >&2
       return 1
     fi
-    setsid "$GUNICORN_BIN" \
+    exec "$GUNICORN_BIN" \
       --bind "$HOST:$PORT" \
       --workers "$GUNICORN_WORKERS" \
       --threads "$GUNICORN_THREADS" \
       --timeout "$GUNICORN_TIMEOUT" \
       --access-logfile - \
       --error-logfile - \
-      "backend.run:app" \
-      > "$LOG_FILE" 2>&1 < /dev/null &
+      "backend.run:app"
   elif [[ "$runner" == "flask" ]]; then
-    setsid "$PYTHON_BIN" -c "from backend.app import create_app; app = create_app(); app.run(debug=False, use_reloader=False, host='$HOST', port=$PORT)" \
-      > "$LOG_FILE" 2>&1 < /dev/null &
+    exec "$PYTHON_BIN" -c "from backend.app import create_app; app = create_app(); app.run(debug=False, use_reloader=False, host='$HOST', port=$PORT)"
   else
     echo "unsupported backend runner: $runner" >&2
     return 2
   fi
+}
+
+start() {
+  local existing_pid
+  existing_pid="$(pid_from_port || true)"
+  if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+    echo "backend already running pid=$existing_pid port=$PORT"
+    echo "$existing_pid" > "$PID_FILE"
+    return 0
+  fi
+
+  cd "$PROJECT_ROOT"
+  setsid "$BASH" "$PROJECT_ROOT/scripts/backend_service.sh" run \
+    > "$LOG_FILE" 2>&1 < /dev/null &
   local pid=$!
   echo "$pid" > "$PID_FILE"
   sleep 1
@@ -112,7 +138,7 @@ start() {
     rm -f "$PID_FILE"
     return 1
   fi
-  echo "started pid=$pid port=$PORT runner=$runner log=$LOG_FILE"
+  echo "started pid=$pid port=$PORT log=$LOG_FILE"
 }
 
 stop() {
@@ -143,6 +169,9 @@ stop() {
 }
 
 case "${1:-status}" in
+  run)
+    run
+    ;;
   start)
     start
     ;;
@@ -157,7 +186,7 @@ case "${1:-status}" in
     status
     ;;
   *)
-    echo "usage: $0 {start|stop|restart|status}" >&2
+    echo "usage: $0 {start|stop|restart|status|run}" >&2
     exit 2
     ;;
 esac

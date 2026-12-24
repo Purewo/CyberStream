@@ -1,6 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { X, Search, Check, Trash2, Download, Upload, AlertCircle, Loader2, Globe, FileText, Star } from 'lucide-react';
-import { movieService } from '../api';
+import React, { useState, useEffect, useMemo } from 'react';
+import { X, Search, Check, Trash2, Download, Upload, AlertCircle, AlertTriangle, Loader2, Globe, FileText, Star } from 'lucide-react';
+import {
+  movieService,
+  getSubtitleCandidateProviderId,
+  getSubtitleProviderLabel,
+  summarizeOnlineSubtitleSearch,
+  type OnlineSubtitleSearchSummary,
+} from '../api';
 import { ResourceSubtitleItem } from '../types';
 import { toast } from '../utils';
 
@@ -28,7 +34,10 @@ export const SubtitleManagerDialog: React.FC<SubtitleManagerDialogProps> = ({
   const [subtitles, setSubtitles] = useState<ResourceSubtitleItem[]>(initialSubtitles || []);
   const [activeDefaultId, setActiveDefaultId] = useState<string | undefined>(defaultSubtitleId);
   const [isSearching, setIsSearching] = useState(false);
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [searchSummary, setSearchSummary] = useState<OnlineSubtitleSearchSummary | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<string>('all');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [isProcessing, setIsProcessing] = useState<string | null>(null);
 
@@ -40,21 +49,41 @@ export const SubtitleManagerDialog: React.FC<SubtitleManagerDialogProps> = ({
         ks = movieTitle;
     }
     setSearchKeyword(ks);
-  }, [movieTitle, season, episode]);
+    setSearchSummary(null);
+    setHasSearched(false);
+    setSearchError(null);
+    setSelectedProvider('all');
+  }, [resourceId, movieTitle, season, episode]);
 
   const handleSearch = async () => {
     if (!searchKeyword.trim()) return;
     setIsSearching(true);
-    setSearchResults([]);
+    setSearchError(null);
+    setSearchSummary(null);
+    setSelectedProvider('all');
     try {
       const res = await movieService.searchOnlineSubtitles(resourceId, searchKeyword);
-      setSearchResults(res?.items || []);
+      setSearchSummary(summarizeOnlineSubtitleSearch(res));
+      setHasSearched(true);
     } catch (e: any) {
-      toast.error('搜索字幕失败: ' + (e.message || String(e)));
+      const msg = e instanceof Error && e.message ? e.message : '在线字幕搜索请求失败，请稍后重试';
+      setSearchError(msg);
+      setHasSearched(true);
+      toast.error(msg);
     } finally {
       setIsSearching(false);
     }
   };
+
+  const searchResults = searchSummary?.items ?? [];
+  const visibleResults = useMemo(() => {
+    if (selectedProvider === 'all') return searchResults;
+    return searchResults.filter((item) => getSubtitleCandidateProviderId(item) === selectedProvider);
+  }, [searchResults, selectedProvider]);
+  const selectedProviderMeta = useMemo(
+    () => (selectedProvider === 'all' ? null : searchSummary?.providers.find((p) => p.providerId === selectedProvider) ?? null),
+    [searchSummary, selectedProvider],
+  );
 
   const handleBind = async (candidate: any) => {
     const candidateId = candidate?.id || candidate?.candidate_id;
@@ -271,92 +300,198 @@ export const SubtitleManagerDialog: React.FC<SubtitleManagerDialogProps> = ({
             </div>
 
             {/* Results */}
-            <div className="pl-2">
-                {searchResults.length > 0 && (
-                    <div className="space-y-3 mt-6">
-                        {searchResults.map((res: any) => (
-                            <div key={res.id} className="flex flex-col sm:flex-row sm:items-center justify-between bg-transparent border border-white/20 p-4 hover:border-white/50 transition-all gap-4 group">
-                                <div className="flex flex-col overflow-hidden w-full sm:w-[75%]">
-                                    <span className="text-base text-white truncate font-['Rajdhani'] font-bold tracking-wider" title={res.title || res.name}>{res.title || res.name}</span>
-                                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs font-bold text-gray-500 uppercase tracking-widest font-['Orbitron']">
-                                        <div className="border border-white/10 px-3 py-1 bg-white/5 flex items-center justify-center min-w-[60px]">
-                                            <span className={
-                                                (res.source || res.id?.split(':')[0])?.toLowerCase() === 'subhd' ? 'text-blue-400' :
-                                                (res.source || res.id?.split(':')[0])?.toLowerCase() === 'srtku' ? 'text-green-400' :
-                                                'text-gray-400'
-                                            }>{res.source || res.id?.split(':')[0]}</span>
-                                        </div>
-                                        {res.format && (
-                                            <span className="flex items-center gap-2">
-                                                <div className="w-4 h-2.5 border border-white/50 rounded-sm"></div>
-                                                <span className="text-gray-500">{res.format_normalized || res.format}</span>
-                                            </span>
-                                        )}
-                                        {res.web_player && res.web_player.supported === false && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-orange-500" title="不兼容网页播放器">
-                                                <span>⚠️ 不兼容网页播放器</span>
-                                            </span>
-                                        )}
-                                        {res.language && (
-                                            <span className="flex items-center gap-2 border-l border-white/10 pl-4">
-                                                <span className="text-gray-400">{typeof res.language === 'string' ? res.language : (res.language?.label || res.language?.name || res.language?.code || '')}</span>
-                                            </span>
-                                        )}
-                                        {res.rating && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4">
-                                                <Star size={12} className="fill-yellow-400/50 text-yellow-500/50" />
-                                                <span className="text-yellow-500/80">{res.rating}</span>
-                                            </span>
-                                        )}
-                                        {res.uploader && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
-                                                👤 {res.uploader}
-                                            </span>
-                                        )}
-                                        {res.download_number && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
-                                                <Download size={12} /> {res.download_number}
-                                            </span>
-                                        )}
-                                        {res.quality && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-[#ffff00]/80">
-                                                <Star size={12} className="fill-[#ffff00]/30" /> {res.quality}
-                                            </span>
-                                        )}
-                                        {res.file_size && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
-                                                {res.file_size}
-                                            </span>
-                                        )}
-                                        {res.update_time && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
-                                                {res.update_time}
-                                            </span>
-                                        )}
-                                        {res.season && (
-                                            <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-primary">
-                                                S{res.season}{res.episode ? `E${res.episode}` : ''}
-                                            </span>
-                                        )}
-                                    </div>
-                                </div>
-                                <button 
-                                    onClick={() => handleBind(res)}
-                                    disabled={isProcessing === res.id}
-                                    className="self-end sm:self-auto shrink-0 flex items-center justify-center gap-2 bg-transparent border border-[#ffff00]/60 hover:bg-[#ffff00]/10 text-[#ffff00] px-6 py-2.5 text-xs font-['Orbitron'] font-bold tracking-[0.2em] transition-all disabled:opacity-50 min-w-[120px]"
-                                >
-                                    {isProcessing === res.id ? <Loader2 size={16} className="animate-spin text-[#ffff00]" /> : <Download size={14} className="text-[#ffff00]" />}
-                                    <span className="text-[#ffff00]">绑定</span>
-                                </button>
-                            </div>
-                        ))}
+            <div className="pl-2 space-y-4">
+                {isSearching && (
+                    <div className="text-xs font-['Rajdhani'] tracking-wider text-[#ffff00]/90 flex items-center gap-3 bg-[#0a0a0a] border border-[#ffff00]/25 p-4 mt-4">
+                        <Loader2 size={16} className="animate-spin text-[#ffff00] shrink-0" />
+                        <span>正在同时从 SubHD 与 SrtKu 检索匹配字幕，请稍候…</span>
                     </div>
                 )}
-                
-                {!isSearching && searchResults.length === 0 && searchKeyword && (
-                    <div className="text-xs font-['Rajdhani'] tracking-wider text-gray-500 flex items-center gap-3 bg-[#0a0a0a] border border-white/5 p-4 mt-6">
-                        <AlertCircle size={16} className="text-gray-500" />
-                        系统正尝试通过外网索引寻找匹配字幕。调整关键字以获得更多结果。
+
+                {!isSearching && searchError && (
+                    <div className="text-xs font-['Rajdhani'] tracking-wider text-red-300 flex items-start gap-3 bg-red-500/10 border border-red-500/35 p-4 mt-4">
+                        <AlertTriangle size={16} className="text-red-400 shrink-0 mt-0.5" />
+                        <span>{searchError}</span>
+                    </div>
+                )}
+
+                {!isSearching && !searchError && hasSearched && searchSummary && (
+                    <>
+                        {/* 来源统计与快速筛选栏 */}
+                        {searchSummary.providers.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2 pt-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedProvider('all')}
+                                    className={`px-3 py-1.5 text-xs font-['Rajdhani'] font-bold border transition-all flex items-center gap-1.5 ${
+                                        selectedProvider === 'all'
+                                            ? 'border-[#ffff00] bg-[#ffff00]/15 text-[#ffff00]'
+                                            : 'border-white/15 bg-black/50 text-gray-400 hover:text-white hover:border-white/30'
+                                    }`}
+                                >
+                                    <span>全部来源</span>
+                                    <span className="font-mono text-[11px]">({searchResults.length})</span>
+                                </button>
+                                {searchSummary.providers.map((p) => {
+                                    const active = selectedProvider === p.providerId;
+                                    const nameColor =
+                                        p.providerId === 'subhd'
+                                            ? 'text-blue-400'
+                                            : p.providerId === 'srtku'
+                                                ? 'text-green-400'
+                                                : 'text-gray-200';
+                                    const statusColor =
+                                        p.status === 'timeout'
+                                            ? 'text-amber-300'
+                                            : p.status === 'error'
+                                                ? 'text-red-400'
+                                                : p.status === 'ok'
+                                                    ? 'text-gray-200'
+                                                    : 'text-gray-500';
+                                    return (
+                                        <button
+                                            key={p.providerId}
+                                            type="button"
+                                            onClick={() => setSelectedProvider(p.providerId)}
+                                            className={`px-3 py-1.5 text-xs font-['Rajdhani'] font-bold border transition-all flex items-center gap-2 ${
+                                                active
+                                                    ? 'border-[#ffff00] bg-[#ffff00]/10'
+                                                    : p.status === 'timeout'
+                                                        ? 'border-amber-500/35 bg-amber-500/5 hover:border-amber-400/60'
+                                                        : p.status === 'error'
+                                                            ? 'border-red-500/35 bg-red-500/5 hover:border-red-400/60'
+                                                            : 'border-white/15 bg-black/50 hover:border-white/30'
+                                            }`}
+                                        >
+                                            <span className={nameColor}>{p.label}</span>
+                                            <span className={`text-[11px] ${statusColor}`}>{p.statusText}</span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        )}
+
+                        {/* 单家或多家异常提示（绝不透传后端原始 message） */}
+                        {searchSummary.issues.length > 0 && (
+                            <div className="text-xs font-['Rajdhani'] tracking-wider text-amber-200 flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/35 p-3.5">
+                                <AlertTriangle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+                                <span>
+                                    {searchSummary.issues.map((i) => i.issueText).join('，')}
+                                    {searchResults.length > 0
+                                        ? '；已保留其余来源的搜索结果。'
+                                        : '；未能获取可用在线字幕，请稍后重试。'}
+                                </span>
+                            </div>
+                        )}
+
+                        {visibleResults.length > 0 ? (
+                            <div className="space-y-3 mt-2">
+                                {visibleResults.map((res) => {
+                                    const pid = getSubtitleCandidateProviderId(res);
+                                    const providerLabel = getSubtitleProviderLabel(pid);
+                                    return (
+                                        <div key={res.id} className="flex flex-col sm:flex-row sm:items-center justify-between bg-transparent border border-white/20 p-4 hover:border-white/50 transition-all gap-4 group">
+                                            <div className="flex flex-col overflow-hidden w-full sm:w-[75%]">
+                                                <span className="text-base text-white truncate font-['Rajdhani'] font-bold tracking-wider" title={res.title || res.name}>{res.title || res.name}</span>
+                                                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs font-bold text-gray-500 uppercase tracking-widest font-['Orbitron']">
+                                                    <div className="border border-white/10 px-3 py-1 bg-white/5 flex items-center justify-center min-w-[60px]">
+                                                        <span className={
+                                                            pid === 'subhd' ? 'text-blue-400' :
+                                                            pid === 'srtku' ? 'text-green-400' :
+                                                            'text-gray-400'
+                                                        }>{providerLabel}</span>
+                                                    </div>
+                                                    {res.format && (
+                                                        <span className="flex items-center gap-2">
+                                                            <div className="w-4 h-2.5 border border-white/50 rounded-sm"></div>
+                                                            <span className="text-gray-500">{res.format_normalized || res.format}</span>
+                                                        </span>
+                                                    )}
+                                                    {res.web_player && res.web_player.supported === false && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-orange-500" title="不兼容网页播放器">
+                                                            <span>⚠️ 不兼容网页播放器</span>
+                                                        </span>
+                                                    )}
+                                                    {res.language && (
+                                                        <span className="flex items-center gap-2 border-l border-white/10 pl-4">
+                                                            <span className="text-gray-400">{typeof res.language === 'string' ? res.language : (res.language?.label || res.language?.name || res.language?.code || '')}</span>
+                                                        </span>
+                                                    )}
+                                                    {res.rating && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4">
+                                                            <Star size={12} className="fill-yellow-400/50 text-yellow-500/50" />
+                                                            <span className="text-yellow-500/80">{res.rating}</span>
+                                                        </span>
+                                                    )}
+                                                    {res.uploader && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
+                                                            👤 {res.uploader}
+                                                        </span>
+                                                    )}
+                                                    {res.download_number && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
+                                                            <Download size={12} /> {res.download_number}
+                                                        </span>
+                                                    )}
+                                                    {res.quality && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-[#ffff00]/80">
+                                                            <Star size={12} className="fill-[#ffff00]/30" /> {res.quality}
+                                                        </span>
+                                                    )}
+                                                    {res.file_size && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
+                                                            {res.file_size}
+                                                        </span>
+                                                    )}
+                                                    {res.update_time && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-gray-500">
+                                                            {res.update_time}
+                                                        </span>
+                                                    )}
+                                                    {res.season && (
+                                                        <span className="flex items-center gap-1 border-l border-white/10 pl-4 text-primary">
+                                                            S{res.season}{res.episode ? `E${res.episode}` : ''}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            <button 
+                                                onClick={() => handleBind(res)}
+                                                disabled={isProcessing === res.id}
+                                                className="self-end sm:self-auto shrink-0 flex items-center justify-center gap-2 bg-transparent border border-[#ffff00]/60 hover:bg-[#ffff00]/10 text-[#ffff00] px-6 py-2.5 text-xs font-['Orbitron'] font-bold tracking-[0.2em] transition-all disabled:opacity-50 min-w-[120px]"
+                                            >
+                                                {isProcessing === res.id ? <Loader2 size={16} className="animate-spin text-[#ffff00]" /> : <Download size={14} className="text-[#ffff00]" />}
+                                                <span className="text-[#ffff00]">绑定</span>
+                                            </button>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        ) : (
+                            <div className="text-xs font-['Rajdhani'] tracking-wider text-gray-400 flex items-center gap-3 bg-[#0a0a0a] border border-white/10 p-4">
+                                <AlertCircle size={16} className="text-gray-500 shrink-0" />
+                                <span>
+                                    {selectedProviderMeta
+                                        ? selectedProviderMeta.status === 'timeout'
+                                            ? `${selectedProviderMeta.label} 请求超时，未返回结果。`
+                                            : selectedProviderMeta.status === 'error'
+                                                ? `${selectedProviderMeta.label} 搜索出错，未返回结果。`
+                                                : `${selectedProviderMeta.label} 没有匹配字幕。`
+                                        : searchSummary.issues.length > 0
+                                            ? '本次搜索未获取到可用字幕，请稍后重试或调整关键词。'
+                                            : searchSummary.providers.length > 0
+                                                ? `搜索完成，${searchSummary.providers.map((p) => p.label).join('、')}均没有匹配字幕。可尝试调整关键词或手动上传本地字幕。`
+                                                : '搜索完成，未找到匹配字幕。可尝试调整关键词或手动上传本地字幕。'}
+                                </span>
+                            </div>
+                        )}
+                    </>
+                )}
+
+                {!isSearching && !hasSearched && !searchError && (
+                    <div className="text-xs font-['Rajdhani'] tracking-wider text-gray-500 flex items-center gap-3 bg-[#0a0a0a] border border-white/5 p-4 mt-4">
+                        <Search size={15} className="text-gray-500 shrink-0" />
+                        <span>输入关键词并点击「搜索」，将同时从 SubHD 与 SrtKu 检索在线字幕。</span>
                     </div>
                 )}
             </div>

@@ -222,6 +222,10 @@ CYBER_SUPERCDN_SERVE_ASSET_URLS=true
 #### `CYBER_SUPERCDN_BUCKET_CACHE_CONTROL`
 上传对象默认缓存策略，默认 `public, max-age=86400`。图片和字幕对象使用内容 hash 路径，刷新后会生成新 URL。
 
+#### `CYBER_SUPERCDN_PROXY_URL`
+
+仅用于后端访问 Super CDN 管理接口（查桶、上传和预热）的代理地址，例如 `http://127.0.0.1:17890`。留空沿用原有网络配置。
+
 #### `CYBER_SUPERCDN_AUTO_UPLOAD_IMAGES` / `CYBER_SUPERCDN_AUTO_UPLOAD_SUBTITLES`
 分别控制图片缓存写入后、用户绑定字幕写入后是否自动上传 Super CDN，默认均为 `true`，但只有在 Super CDN provider 启用后生效。
 
@@ -365,27 +369,15 @@ OpenList `AliyundriveOpen` 使用在线刷新接口时的地址，默认 `https:
 #### `CYBER_MANAGED_OPENLIST_BAIDUNETDISK_RENEW_API_URL`
 OpenList `BaiduNetdisk` 使用的刷新接口地址，默认 `https://api.oplist.org/baiduyun/renewapi`。后端会把实际使用的 `client_id/client_secret` 和 token 写入 localhost OpenList 挂载，不会返回给前端。
 
-### 2.14 聚合搜索配置
-
-#### `CYBER_AGGREGATOR_DEFAULT_SOURCE`
-外部影视资源站默认搜索源，默认 `rarbt`。
-
-#### `CYBER_AGGREGATOR_PROXY_URL`
-聚合搜索统一代理地址。国内服务器访问 `btbtla`、`rarbt` 不稳定时可设置，例如 `http://127.0.0.1:7890`；单源代理未设置时会回退到该值。
-
-#### `CYBER_AGGREGATOR_BTBTLA_PROXY`
-`btbtla` 单源代理地址。留空时回退到 `CYBER_AGGREGATOR_PROXY_URL`；未配置统一代理时保留历史默认 `http://127.0.0.1:10808`。
-
-#### `CYBER_AGGREGATOR_RARBT_PROXY`
-`rarbt` 单源代理地址。留空时回退到 `CYBER_AGGREGATOR_PROXY_URL`；未配置代理时会尝试系统代理或直连。
-
-### 2.15 在线字幕配置
+### 2.14 在线字幕配置
 
 #### `CYBER_ONLINE_SUBTITLE_SEARCH_TIMEOUT_SECONDS`
-SubHD 搜索请求超时上限，默认 `8` 秒。SubHD 是默认在线字幕源。
+SubHD 单次搜索的总预算，默认 `8` 秒，涵盖此次搜索的所有候选关键词。
 
 #### `CYBER_ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS`
-SrtKu 搜索请求总超时上限，默认 `5` 秒。SrtKu 仍然是显式备用源；如果网络侧访问 `srtku.com` 不稳定，后端会在超时后返回 `providers.errors`，其中 `reason=timeout`，避免前端把慢源超时误判成整体故障。
+SrtKu 单次搜索的总预算，默认 `12` 秒，涵盖影视搜索页、字幕列表页及所有候选关键词。已有环境变量继续覆盖默认值；无效或非正数设置使用默认值。
+
+未指定 `providers` 时并行搜索 SubHD 和 SrtKu。后端搜索及响应处理的总预算为 `16` 秒，其中最多 `15` 秒用于来源工作，预留 `1` 秒合并候选和生成响应。按默认配置，等候来源最长 `12` 秒，预算包含所有关键词、验证码处理和候选评分。来源超时或出错时通过 `providers.errors` 返回 `timeout` 或 `error`，并保留已经取得的候选。成功搜索但无匹配时不产生错误记录。
 
 #### `CYBER_ONLINE_SUBTITLE_PROXY_ENABLED`
 在线字幕 provider 是否使用代理，默认 `false`。国内服务器访问 SubHD/SrtKu 不稳定时可开启；开启后搜索与下载都会走同一组代理，并关闭 `requests` 环境代理读取。
@@ -414,7 +406,7 @@ SrtKu 搜索请求总超时上限，默认 `5` 秒。SrtKu 仍然是显式备用
 #### `CYBER_SUBTITLE_WEBVTT_CONVERSION_MAX_BYTES`
 字幕转 WebVTT 的输入大小限制，默认 `0`（不限制）；可按部署内存预算设置正整数。
 
-### 2.16 用户管理配置
+### 2.15 用户管理配置
 
 #### `CYBER_USER_MANAGEMENT_ENABLED`
 用户管理总开关，默认 `false`。关闭时不改变现有业务行为；开启后网页端通过 Cookie 会话登录；当 `CYBER_AUTH_ENABLED=true` 且已配置 `CYBER_API_TOKEN` 时，该 token 保留为管理员后门。
@@ -446,7 +438,7 @@ CYBER_CORS_SUPPORTS_CREDENTIALS=true
 #### `CYBER_LOGIN_RATE_LIMIT_MAX_ATTEMPTS` / `CYBER_LOGIN_RATE_LIMIT_WINDOW_SECONDS` / `CYBER_LOGIN_RATE_LIMIT_LOCK_SECONDS` / `CYBER_LOGIN_RATE_LIMIT_MAX_BUCKETS`
 登录限流参数，默认 5 分钟内失败 `5` 次后锁定 `900` 秒。限流按 `request.remote_addr` + 用户名在当前后端进程内记录；如需使用反代透传的真实客户端 IP，应通过 `CYBER_TRUST_PROXY_HEADERS` / `ProxyFix` 配置可信代理层，而不是直接信任任意 `X-Forwarded-For`。限流最多保留 `10000` 个唯一尝试桶，超过后优先淘汰最旧且未锁定的记录。
 
-### 2.17 维护任务持久化配置
+### 2.16 维护任务持久化配置
 
 #### `CYBER_MAINTENANCE_JOB_RESULT_ITEM_LIMIT`
 维护任务写入 `maintenance_jobs` 时，`result.items` 最多保留的条数，默认 `20`。内存中的刚执行结果仍保持完整；持久化结果会附加 `result_truncated`、`result_item_count` 和 `persisted_item_limit`。

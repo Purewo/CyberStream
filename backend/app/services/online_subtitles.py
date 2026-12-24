@@ -2,13 +2,18 @@ import importlib.util
 import gzip
 import inspect
 import io
+import math
 import os
 import re
 import tarfile
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import BoundedSemaphore, Lock
+from types import SimpleNamespace
 
 from flask import current_app, has_app_context
 
@@ -16,9 +21,12 @@ from backend import config
 
 
 SUPPORTED_ONLINE_SUBTITLE_PROVIDERS = ("subhd", "srtku")
-DEFAULT_ONLINE_SUBTITLE_PROVIDERS = ("subhd",)
+_SEARCH_SLOTS = {provider_id: BoundedSemaphore(4) for provider_id in SUPPORTED_ONLINE_SUBTITLE_PROVIDERS}
+_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="subtitle-search")
+_SEARCH_RESPONSE_RESERVE_SECONDS = 1.0
 IGNORED_ONLINE_SUBTITLE_PROVIDERS = {
     "opensubtitles": "disabled_low_quality_source",
+    "subhd": "temporarily_disabled_unstable",
 }
 SUBTITLE_SUFFIXES = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup"}
 TEXT_SUBTITLE_SUFFIXES = {".srt", ".ass", ".ssa", ".vtt"}
@@ -111,9 +119,15 @@ def _parse_positive_int(value, default, max_value):
     return max(1, min(parsed, max_value))
 
 
-def _normalize_provider_list(raw):
+def _enabled_provider_ids():
+    if _config_value("ONLINE_SUBTITLE_SUBHD_ENABLED", False):
+        return SUPPORTED_ONLINE_SUBTITLE_PROVIDERS
+    return ("srtku",)
+
+
+def _normalize_provider_list(raw, enabled_providers):
     if not raw:
-        requested = list(DEFAULT_ONLINE_SUBTITLE_PROVIDERS)
+        requested = enabled_providers
     elif isinstance(raw, str):
         requested = [item.strip().lower() for item in raw.split(",") if item.strip()]
     else:
@@ -123,17 +137,16 @@ def _normalize_provider_list(raw):
     ignored = []
     unsupported = []
     for provider in requested:
-        if provider in IGNORED_ONLINE_SUBTITLE_PROVIDERS:
+        if provider in enabled_providers:
+            if provider not in providers:
+                providers.append(provider)
+        elif provider in IGNORED_ONLINE_SUBTITLE_PROVIDERS:
             ignored.append({
                 "id": provider,
                 "reason": IGNORED_ONLINE_SUBTITLE_PROVIDERS[provider],
             })
-            continue
-        if provider not in SUPPORTED_ONLINE_SUBTITLE_PROVIDERS:
+        else:
             unsupported.append(provider)
-            continue
-        if provider not in providers:
-            providers.append(provider)
 
     return providers, ignored, unsupported
 
@@ -232,26 +245,20 @@ def _clamp_timeout_value(value, cap):
         return cap
 
 
-def _cap_session_timeout(session, timeout_seconds, deadline=None):
+def _remaining_search_time(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Subtitle provider search timed out")
+    return remaining
+
+
+def _cap_session_timeout(session, deadline):
     if session is None or not hasattr(session, "get"):
         return session
-    try:
-        cap = float(timeout_seconds)
-    except (TypeError, ValueError):
-        return session
-    if cap <= 0:
-        return session
-
     original_get = session.get
 
     def get_with_timeout_cap(url, **kwargs):
-        timeout_cap = cap
-        if deadline is not None:
-            remaining = float(deadline) - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Subtitle provider search timed out")
-            timeout_cap = min(cap, remaining)
-        kwargs["timeout"] = _clamp_timeout_value(kwargs.get("timeout"), timeout_cap)
+        kwargs["timeout"] = _clamp_timeout_value(kwargs.get("timeout"), _remaining_search_time(deadline))
         return original_get(url, **kwargs)
 
     session.get = get_with_timeout_cap
@@ -561,10 +568,6 @@ def _episode_rank(resource, item):
     return 2
 
 
-def _has_exact_episode_match(items, resource):
-    return any(_episode_rank(resource, item) == 0 for item in items or [])
-
-
 def _candidate_format_tokens(value):
     raw = str(value or "").strip().lower()
     if not raw:
@@ -711,36 +714,17 @@ def _normalize_srtku_item(item, film_title=None):
     })
 
 
-def _search_subhd(query, limit):
-    module = _load_skill_module("subhd_core")
-    session = _cap_session_timeout(
-        _configure_provider_session(module.make_session()),
-        _config_float("ONLINE_SUBTITLE_SEARCH_TIMEOUT_SECONDS", 8.0),
-    )
-    rows = module.search_subtitle(query, session=session)
-    items = []
-    for row in rows or []:
+def _search_subhd(module, session, query):
+    for row in module.search_subtitle(query, session=session) or []:
         item = _normalize_subhd_item(row)
         if item:
-            items.append(item)
-        if len(items) >= limit:
-            break
-    return items
+            yield item
 
 
-def _search_srtku(query, limit):
-    module = _load_skill_module("srtku_core")
-    timeout_seconds = _config_float("ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS", 5.0)
-    deadline = time.monotonic() + timeout_seconds if timeout_seconds > 0 else None
-    session = _cap_session_timeout(
-        _configure_provider_session(module.make_session()),
-        timeout_seconds,
-        deadline=deadline,
-    )
+def _search_srtku(module, session, query):
     film_payload = module.search_film(query, page=1, session=session)
     titles = film_payload.get("titles") or []
     list_urls = film_payload.get("list_urls") or []
-    items = []
 
     for index, list_url in enumerate(list_urls[:3]):
         film_title = titles[index] if index < len(titles) else ""
@@ -748,10 +732,63 @@ def _search_srtku(query, limit):
         for row in rows or []:
             item = _normalize_srtku_item(row, film_title=film_title)
             if item:
-                items.append(item)
-            if len(items) >= limit:
-                return items
-    return items
+                yield item
+
+
+class _ProviderSearch:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.attempts = []
+        self.items = []
+        self.query_used = None
+        self.lock = Lock()
+
+    def snapshot(self):
+        with self.lock:
+            return self.attempts.copy(), self.items.copy(), self.query_used
+
+    def run(self, provider_id, app, episode, search_queries, limit):
+        # The request's app supplies configuration. Request globals and ORM objects stay on its thread.
+        with app.app_context() if app is not None else nullcontext():
+            _remaining_search_time(self.deadline)
+            module = _load_skill_module(f"{provider_id}_core")
+            session = _cap_session_timeout(_configure_provider_session(module.make_session()), self.deadline)
+            search = _search_subhd if provider_id == "subhd" else _search_srtku
+            try:
+                for query in search_queries:
+                    with self.lock:
+                        _remaining_search_time(self.deadline)
+                        self.attempts.append(query)
+                    exact_match = False
+                    for index, item in enumerate(search(module, session, query), start=1):
+                        sort_key = _candidate_sort_key(item, episode)
+                        with self.lock:
+                            _remaining_search_time(self.deadline)
+                            self.items.append((sort_key, item))
+                            self.query_used = query
+                        exact_match |= sort_key[0] == 0
+                        if index >= limit:
+                            break
+                    _remaining_search_time(self.deadline)
+                    if exact_match:
+                        break
+            finally:
+                close = getattr(session, "close", None)
+                if close is not None:
+                    close()
+
+
+def _provider_search_budget(provider_id):
+    if provider_id == "srtku":
+        name = "ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS"
+        default = config.DEFAULT_ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS
+    else:
+        name = "ONLINE_SUBTITLE_SEARCH_TIMEOUT_SECONDS"
+        default = config.DEFAULT_ONLINE_SUBTITLE_SEARCH_TIMEOUT_SECONDS
+    seconds = _config_float(name, default)
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = default
+    return seconds
 
 
 def _provider_error_reason(exc):
@@ -762,7 +799,45 @@ def _provider_error_reason(exc):
     return "error"
 
 
+def _run_provider_searches(provider_ids, resource, search_queries, limit, started_at):
+    app = current_app._get_current_object() if has_app_context() else None
+    episode = SimpleNamespace(season=getattr(resource, "season", None), episode=getattr(resource, "episode", None))
+    provider_cutoff = started_at + config.ONLINE_SUBTITLE_SEARCH_MAX_SECONDS - _SEARCH_RESPONSE_RESERVE_SECONDS
+    searches = {}
+    futures = {}
+    failures = {}
+    for provider_id in provider_ids:
+        deadline = min(provider_cutoff, started_at + _provider_search_budget(provider_id))
+        search = _ProviderSearch(deadline)
+        searches[provider_id] = search
+        slot = _SEARCH_SLOTS[provider_id]
+        if not slot.acquire(blocking=False):
+            failures[provider_id] = RuntimeError("Subtitle provider search is busy")
+            continue
+        try:
+            future = _SEARCH_EXECUTOR.submit(search.run, provider_id, app, episode, search_queries, limit)
+        except RuntimeError as exc:
+            slot.release()
+            failures[provider_id] = exc
+            continue
+        future.add_done_callback(lambda _, slot=slot: slot.release())
+        futures[provider_id] = future
+
+    # A stalled network call may outlive its socket timeout. Stop waiting at the provider deadline.
+    for provider_id in sorted(futures, key=lambda key: searches[key].deadline):
+        future = futures[provider_id]
+        try:
+            future.result(timeout=max(0, searches[provider_id].deadline - time.monotonic()))
+        except Exception as exc:
+            future.cancel()
+            if isinstance(exc, TimeoutError) and not str(exc):
+                exc = TimeoutError("Subtitle provider search timed out")
+            failures[provider_id] = exc
+    return searches, failures
+
+
 def search_online_subtitles(resource, query=None, providers=None, limit=50, max_query_attempts=None):
+    started_at = time.monotonic()
     limit = _parse_positive_int(limit, default=50, max_value=50)
     all_search_queries = _resource_search_queries(resource, override=query)
     if not all_search_queries:
@@ -774,50 +849,38 @@ def search_online_subtitles(resource, query=None, providers=None, limit=50, max_
     )
     search_queries = all_search_queries[:query_attempt_limit]
 
-    provider_ids, ignored, unsupported = _normalize_provider_list(providers)
+    enabled_providers = _enabled_provider_ids()
+    provider_ids, ignored, unsupported = _normalize_provider_list(providers, enabled_providers)
     provider_errors = []
     provider_query_used = {}
     provider_query_attempts = {}
-    provider_skipped = []
     items = []
 
+    searches, failures = _run_provider_searches(provider_ids, resource, search_queries, limit, started_at)
     for provider_id in provider_ids:
-        provider_items = []
-        for search_query in search_queries:
-            provider_query_attempts.setdefault(provider_id, []).append(search_query)
-            try:
-                query_items = []
-                if provider_id == "subhd":
-                    query_items = _search_subhd(search_query, limit)
-                elif provider_id == "srtku":
-                    query_items = _search_srtku(search_query, limit)
-                if query_items:
-                    provider_items.extend(query_items)
-                    provider_query_used[provider_id] = search_query
-                    if getattr(resource, "season", None) is None and getattr(resource, "episode", None) is None:
-                        break
-                    if _has_exact_episode_match(query_items, resource):
-                        break
-            except Exception as e:
-                provider_errors.append({
-                    "provider_id": provider_id,
-                    "query": search_query,
-                    "reason": _provider_error_reason(e),
-                    "message": str(e),
-                })
-                break
+        attempts, provider_items, query_used = searches[provider_id].snapshot()
+        if attempts:
+            provider_query_attempts[provider_id] = attempts
+        if query_used:
+            provider_query_used[provider_id] = query_used
+        if provider_id in failures:
+            exc = failures[provider_id]
+            provider_errors.append({
+                "provider_id": provider_id,
+                "query": attempts[-1] if attempts else search_queries[0],
+                "reason": _provider_error_reason(exc),
+                "message": str(exc),
+            })
         items.extend(provider_items)
 
+    # Workers score candidates before publishing them. Merge only bounded, scored snapshots.
     deduped = {}
-    for item in items:
-        item_id = item.get("id")
-        if item_id and item_id not in deduped:
-            deduped[item_id] = item
+    for sort_key, item in items:
+        deduped.setdefault(item["id"], (sort_key, item))
 
-    sorted_items = sorted(deduped.values(), key=lambda item: _candidate_sort_key(item, resource))
     items = []
     count_by_provider = {}
-    for item in sorted_items:
+    for _, item in sorted(deduped.values(), key=lambda candidate: candidate[0]):
         provider_id = item.get("provider_id")
         if count_by_provider.get(provider_id, 0) >= limit:
             continue
@@ -833,13 +896,13 @@ def search_online_subtitles(resource, query=None, providers=None, limit=50, max_
         "resource_id": getattr(resource, "id", None),
         "movie_id": getattr(resource, "movie_id", None),
         "providers": {
-            "enabled": list(SUPPORTED_ONLINE_SUBTITLE_PROVIDERS),
-            "default": list(DEFAULT_ONLINE_SUBTITLE_PROVIDERS),
+            "enabled": list(enabled_providers),
+            "default": list(enabled_providers),
             "used": provider_ids,
             "query_used": provider_query_used,
             "query_attempts": provider_query_attempts,
             "ignored": ignored,
-            "skipped": provider_skipped,
+            "skipped": [],
             "unsupported": unsupported,
             "errors": provider_errors,
         },
@@ -874,7 +937,9 @@ def _parse_candidate_id(candidate_id):
     provider_id, source_key = raw.split(":", 1)
     provider_id = provider_id.strip().lower()
     source_key = source_key.strip()
-    if provider_id not in SUPPORTED_ONLINE_SUBTITLE_PROVIDERS:
+    if provider_id not in _enabled_provider_ids():
+        if provider_id == "subhd":
+            raise OnlineSubtitleError("SubHD subtitle provider is temporarily disabled", code=40062)
         raise OnlineSubtitleError("Unsupported subtitle provider", code=40062)
     if not source_key or not re.match(r"^[A-Za-z0-9_.-]+$", source_key):
         raise OnlineSubtitleError("Invalid subtitle candidate key", code=40063)

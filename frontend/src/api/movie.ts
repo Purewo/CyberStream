@@ -1,6 +1,6 @@
 import { getApiBase } from '../platform';
 import { fetchApi, fetchApiRaw, mapApiMovieToUi, mapSeasonCardToUi, getDeviceId, ApiPagination, ApiMovieSimple, ApiMovieDetailed, ApiResponse, ApiMovieList } from './core';
-import { Movie, Episode, HistoryItem, Notification, Resource, Genre, TechSpecs, FilterDictionaries } from '../types/index';
+import { Movie, Episode, HistoryItem, Notification, Resource, Genre, TechSpecs, FilterDictionaries, OnlineSubtitleCandidate, OnlineSubtitleSearchResponse, OnlineSubtitleProviderError } from '../types/index';
 import type { components } from './schema';
 
 type MetadataProviderCatalog = components["schemas"]["MetadataProviderCatalog"];
@@ -126,12 +126,25 @@ export const movieService = {
     return `${getApiBase()}/v1/resources/${resourceId}/stream?subtitle_id=${subtitle?.id || subtitle}`;
   },
 
-  searchOnlineSubtitles: async (resourceId: string, keyword?: string): Promise<any> => {
+  searchOnlineSubtitles: async (resourceId: string, keyword?: string): Promise<OnlineSubtitleSearchResponse> => {
     let url = `/v1/resources/${resourceId}/subtitles/online/search`;
-    if (keyword) {
-      url += `?keyword=${encodeURIComponent(keyword)}`;
+    if (keyword && keyword.trim()) {
+      url += `?keyword=${encodeURIComponent(keyword.trim())}`;
     }
-    return await fetchApi<any>(url);
+    const res = await fetchApiRaw<OnlineSubtitleSearchResponse>(url, { cache: 'no-store' });
+    if (!res.ok || !res.data) {
+      if (res.status === 401) {
+        throw new Error('登录状态已失效，请重新登录后再搜索字幕');
+      }
+      if (res.status === 403) {
+        throw new Error('当前账号暂无权限执行在线字幕搜索');
+      }
+      if (res.status === 0) {
+        throw new Error('网络连接异常，无法连接在线字幕搜索服务');
+      }
+      throw new Error('在线字幕搜索请求失败，请稍后重试');
+    }
+    return res.data;
   },
 
   bindOnlineSubtitle: async (resourceId: string, candidateId: string, downloadIndex?: number): Promise<any> => {
@@ -641,3 +654,110 @@ export const movieService = {
   }
 };
 
+
+export type OnlineSubtitleProviderState = 'ok' | 'empty' | 'timeout' | 'error';
+
+export interface OnlineSubtitleProviderSummary {
+  providerId: string;
+  label: string;
+  count: number;
+  status: OnlineSubtitleProviderState;
+  statusText: string;
+  issueText?: string;
+}
+
+export interface OnlineSubtitleSearchSummary {
+  items: OnlineSubtitleCandidate[];
+  providers: OnlineSubtitleProviderSummary[];
+  issues: OnlineSubtitleProviderSummary[];
+}
+
+export function getSubtitleCandidateProviderId(item: OnlineSubtitleCandidate | null | undefined): string {
+  const raw = item?.provider_id || item?.source || (typeof item?.id === 'string' ? item.id.split(':')[0] : '');
+  return String(raw || '').trim().toLowerCase();
+}
+
+export function getSubtitleProviderLabel(providerId: string): string {
+  const normalized = String(providerId || '').trim().toLowerCase();
+  if (normalized === 'subhd') return 'SubHD';
+  if (normalized === 'srtku') return 'SrtKu';
+  return normalized ? normalized.toUpperCase() : '未知来源';
+}
+
+export function summarizeOnlineSubtitleSearch(
+  response: OnlineSubtitleSearchResponse | null | undefined,
+): OnlineSubtitleSearchSummary {
+  const items = Array.isArray(response?.items) ? response.items : [];
+  const countByProvider =
+    response?.count_by_provider && typeof response.count_by_provider === 'object'
+      ? response.count_by_provider
+      : {};
+  const usedList = Array.isArray(response?.providers?.used) ? response.providers.used : [];
+  const rawErrors: OnlineSubtitleProviderError[] = Array.isArray(response?.providers?.errors)
+    ? response.providers.errors
+    : [];
+
+  const errorByProvider = new Map<string, OnlineSubtitleProviderError>();
+  for (const err of rawErrors) {
+    const pid = String(err?.provider_id || '').trim().toLowerCase();
+    if (pid && !errorByProvider.has(pid)) {
+      errorByProvider.set(pid, err);
+    }
+  }
+
+  const orderedIds: string[] = [];
+  const addId = (raw?: string) => {
+    const pid = String(raw || '').trim().toLowerCase();
+    if (pid && !orderedIds.includes(pid)) {
+      orderedIds.push(pid);
+    }
+  };
+  for (const pid of usedList) addId(pid);
+  for (const pid of Object.keys(countByProvider)) addId(pid);
+  for (const pid of errorByProvider.keys()) addId(pid);
+  for (const item of items) addId(getSubtitleCandidateProviderId(item));
+
+  const providers: OnlineSubtitleProviderSummary[] = orderedIds.map((providerId) => {
+    const label = getSubtitleProviderLabel(providerId);
+    const counted = countByProvider[providerId];
+    const count =
+      typeof counted === 'number' && Number.isFinite(counted)
+        ? counted
+        : items.filter((item) => getSubtitleCandidateProviderId(item) === providerId).length;
+    const err = errorByProvider.get(providerId);
+
+    let status: OnlineSubtitleProviderState;
+    let statusText: string;
+    let issueText: string | undefined;
+
+    if (err) {
+      if (err.reason === 'timeout') {
+        status = 'timeout';
+        statusText = count > 0 ? `${count} 条 · 部分超时` : '请求超时';
+        issueText = `${label} 请求超时`;
+      } else {
+        status = 'error';
+        statusText = count > 0 ? `${count} 条 · 部分出错` : '搜索出错';
+        issueText = `${label} 搜索出错`;
+      }
+    } else if (count > 0) {
+      status = 'ok';
+      statusText = `${count} 条`;
+    } else {
+      status = 'empty';
+      statusText = '无匹配';
+    }
+
+    return {
+      providerId,
+      label,
+      count,
+      status,
+      statusText,
+      issueText,
+    };
+  });
+
+  const issues = providers.filter((p) => p.status === 'timeout' || p.status === 'error');
+  return { items, providers, issues };
+}

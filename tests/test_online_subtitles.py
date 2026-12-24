@@ -4,11 +4,13 @@ import gzip
 import io
 import sys
 import tempfile
+import time
 import types
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from threading import Barrier, Event
+from unittest.mock import call, patch
 from urllib.parse import urlparse
 
 import py7zr
@@ -18,10 +20,12 @@ from tests.path_cleaner_test_utils import PROJECT_ROOT
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend import config
 from backend.app import create_app
 from backend.app.extensions import db
 from backend.app.models import MediaResource, Movie, ResourceSubtitle, StorageSource
 from backend.app.services import online_subtitles
+from backend.app.services.online_subtitle_providers import srtku_core, subhd_core
 from backend.app.services.online_subtitles import OnlineSubtitleError, normalize_downloaded_subtitle_file
 
 
@@ -331,6 +335,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertFalse(session.trust_env)
 
     def test_online_search_uses_subhd_and_srtku_but_ignores_opensubtitles(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -363,13 +368,40 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual("srt987", data["items"][1]["source_key"])
         self.assertEqual(0, data["items"][1]["downloads"][0]["download_index"])
 
-    def test_online_search_defaults_to_subhd_primary_provider(self):
+    def test_online_search_defaults_to_srtku_and_ignores_explicit_subhd(self):
+        resource = self._resource()
+        url = f"/api/v1/resources/{resource.id}/subtitles/online/search"
+        ignored_subhd = {"id": "subhd", "reason": "temporarily_disabled_unstable"}
+        for query, used, ignored in (
+            ("", ["srtku"], []),
+            ("?providers=subhd,srtku", ["srtku"], [ignored_subhd]),
+            ("?providers=subhd", [], [ignored_subhd]),
+        ):
+            with self.subTest(query=query), patch.object(
+                online_subtitles, "_load_skill_module", side_effect=self._fake_skill_module,
+            ) as load_module:
+                response = self.client.get(url + query)
+
+                self.assertEqual(200, response.status_code)
+                data = response.get_json()["data"]
+                self.assertEqual(["srtku"], data["providers"]["enabled"])
+                self.assertEqual(["srtku"], data["providers"]["default"])
+                self.assertEqual(used, data["providers"]["used"])
+                self.assertEqual(ignored, data["providers"]["ignored"])
+                self.assertEqual([], data["providers"]["unsupported"])
+                self.assertEqual([], data["providers"]["errors"])
+                expected_candidates = ["srtku:srt987"] if used else []
+                self.assertEqual(expected_candidates, [item["candidate_id"] for item in data["items"]])
+                self.assertEqual([call("srtku_core")] if used else [], load_module.call_args_list)
+
+    def test_online_search_subhd_opt_in_restores_both_default_providers(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
             "backend.app.services.online_subtitles._load_skill_module",
             side_effect=self._fake_skill_module,
-        ):
+        ) as load_module:
             response = self.client.get(
                 f"/api/v1/resources/{resource.id}/subtitles/online/search"
                 "?query=Online%20Subtitle%20Movie"
@@ -377,12 +409,15 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         data = response.get_json()["data"]
-        self.assertEqual(["subhd"], data["providers"]["default"])
-        self.assertEqual(["subhd"], data["providers"]["used"])
-        self.assertEqual({"subhd": 1}, data["count_by_provider"])
-        self.assertEqual("subhd:abc123", data["items"][0]["candidate_id"])
+        self.assertEqual(["subhd", "srtku"], data["providers"]["enabled"])
+        self.assertEqual(["subhd", "srtku"], data["providers"]["default"])
+        self.assertEqual(["subhd", "srtku"], data["providers"]["used"])
+        self.assertEqual({"subhd": 1, "srtku": 1}, data["count_by_provider"])
+        self.assertEqual({"subhd:abc123", "srtku:srt987"}, {item["candidate_id"] for item in data["items"]})
+        self.assertCountEqual([call("subhd_core"), call("srtku_core")], load_module.call_args_list)
 
     def test_online_search_prefers_localized_title_before_original_title(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._localized_movie_resource()
 
         def fake_skill_module(module_name):
@@ -407,7 +442,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         with patch(
             "backend.app.services.online_subtitles._load_skill_module",
             side_effect=fake_skill_module,
-        ):
+        ) as load_module:
             response = self.client.get(
                 f"/api/v1/resources/{resource.id}/subtitles/online/search"
                 "?providers=subhd"
@@ -418,8 +453,11 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual("冰雪奇缘2", data["query_candidates"][0])
         self.assertEqual("冰雪奇缘2", data["providers"]["query_used"]["subhd"])
         self.assertEqual("subhd:frozen2-cn", data["items"][0]["candidate_id"])
+        self.assertEqual(["subhd"], data["providers"]["used"])
+        load_module.assert_called_once_with("subhd_core")
 
     def test_online_search_reports_srtku_timeout_without_dropping_primary_results(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         def fake_skill_module(module_name):
@@ -457,7 +495,180 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual("timeout", data["providers"]["errors"][0]["reason"])
         self.assertEqual("srtku", data["providers"]["errors"][0]["provider_id"])
 
+    def test_online_search_reports_srtku_upstream_failures_and_keeps_subhd(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
+        resource = self._resource()
+        list_url = "https://srtku.com/subs/online-subtitle-movie"
+        film_page = FakeCDNResponse(text=f'<div class="title"><p class="tt"><a href="{list_url}">Movie</a></p></div>')
+
+        def load_module(name):
+            return srtku_core if name == "srtku_core" else self._fake_skill_module(name)
+
+        for failed_page, upstream, expected_message in (
+            ("film", FakeCDNResponse(status_code=403), "HTTP 403"),
+            ("list", FakeCDNResponse(status_code=503), "HTTP 503"),
+            ("list", FakeCDNResponse(text="<html>security_verify_img</html>"), "verification failed"),
+        ):
+            with self.subTest(page=failed_page, expected_message=expected_message):
+                def fetch(session, url):
+                    if url == list_url or failed_page == "film":
+                        return upstream
+                    return film_page
+
+                # Model the final response from the provider's existing fetch path.
+                with patch.object(srtku_core, "_fetch", side_effect=fetch), patch.object(
+                    online_subtitles, "_load_skill_module", side_effect=load_module
+                ):
+                    response = self.client.get(f"/api/v1/resources/{resource.id}/subtitles/online/search")
+
+                self.assertEqual(200, response.status_code)
+                data = response.get_json()["data"]
+                self.assertEqual({"subhd": 1}, data["count_by_provider"])
+                (error,) = data["providers"]["errors"]
+                self.assertEqual("srtku", error["provider_id"])
+                self.assertEqual(data["query"], error["query"])
+                self.assertEqual("error", error["reason"])
+                self.assertIn(expected_message, error["message"])
+
+    def test_online_search_reports_subhd_upstream_failure_and_keeps_srtku(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
+        resource = self._resource()
+
+        def load_module(name):
+            return subhd_core if name == "subhd_core" else self._fake_skill_module(name)
+
+        with patch.object(subhd_core.requests.Session, "get", return_value=FakeCDNResponse(status_code=503)), patch.object(
+            online_subtitles, "_load_skill_module", side_effect=load_module
+        ):
+            response = self.client.get(f"/api/v1/resources/{resource.id}/subtitles/online/search")
+
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()["data"]
+        self.assertEqual({"srtku": 1}, data["count_by_provider"])
+        (error,) = data["providers"]["errors"]
+        self.assertEqual("subhd", error["provider_id"])
+        self.assertEqual("error", error["reason"])
+        self.assertIn("HTTP 503", error["message"])
+
+    def test_online_search_keeps_srtku_candidates_when_a_later_list_times_out(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
+        resource = self._resource()
+        release_list = Event()
+        self.app.config["ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS"] = 0.6
+        module = self._fake_skill_module("srtku_core")
+        search_first_list = module.search_subtitle
+        module.search_film = lambda *args, **kwargs: {
+            "titles": ["First", "Second"], "list_urls": ["first", "second"],
+        }
+
+        def search_list(url, session=None):
+            if url == "second":
+                release_list.wait(4)
+            return search_first_list(url, session=session)
+
+        module.search_subtitle = search_list
+        with patch.object(
+            online_subtitles, "_load_skill_module",
+            side_effect=lambda name: module if name == "srtku_core" else self._fake_skill_module(name),
+        ):
+            try:
+                response = self.client.get(f"/api/v1/resources/{resource.id}/subtitles/online/search")
+            finally:
+                release_list.set()
+
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()["data"]
+        self.assertEqual({"subhd": 1, "srtku": 1}, data["count_by_provider"])
+        self.assertEqual(data["query"], data["providers"]["query_used"]["srtku"])
+        (error,) = data["providers"]["errors"]
+        self.assertEqual("srtku", error["provider_id"])
+        self.assertEqual("timeout", error["reason"])
+
+    def test_online_search_runs_providers_in_parallel_with_app_config(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
+        resource = self._resource()
+        simultaneous = Barrier(2, timeout=2)
+        proxies = {"https": "http://subtitle-proxy.example"}
+        self.app.config["ONLINE_SUBTITLE_PROXIES"] = proxies
+
+        def load_module(name):
+            module = self._fake_skill_module(name)
+            module.make_session = lambda: types.SimpleNamespace(proxies={}, trust_env=True)
+            attr = "search_subtitle" if name == "subhd_core" else "search_film"
+            search = getattr(module, attr)
+
+            def synchronized_search(*args, session, **kwargs):
+                simultaneous.wait()
+                self.assertEqual(proxies, session.proxies)
+                self.assertFalse(session.trust_env)
+                return search(*args, session=session, **kwargs)
+
+            setattr(module, attr, synchronized_search)
+            return module
+
+        with patch.object(online_subtitles, "_load_skill_module", side_effect=load_module):
+            response = self.client.get(f"/api/v1/resources/{resource.id}/subtitles/online/search")
+
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()["data"]
+        self.assertEqual({"subhd": 1, "srtku": 1}, data["count_by_provider"])
+        self.assertEqual([], data["providers"]["errors"])
+
+    def test_online_search_16_second_response_budget_caps_all_keyword_attempts(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
+        self.assertEqual(16.0, config.ONLINE_SUBTITLE_SEARCH_MAX_SECONDS)
+        self.assertEqual(1.0, online_subtitles._SEARCH_RESPONSE_RESERVE_SECONDS)
+        resource = self._episode_resource()
+        release_stalled_calls = Event()
+        first_keyword = "No Hit"
+        self.app.config.update(
+            ONLINE_SUBTITLE_SEARCH_TIMEOUT_SECONDS=60.0,
+            ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS=60.0,
+        )
+
+        def search(query, **kwargs):
+            if query != first_keyword:
+                release_stalled_calls.wait(4)
+            return []
+
+        def load_module(name):
+            if name == "subhd_core":
+                return types.SimpleNamespace(make_session=object, search_subtitle=search)
+
+            def search_film(query, **kwargs):
+                search(query)
+                return {"titles": [], "list_urls": []}
+
+            return types.SimpleNamespace(make_session=object, search_film=search_film)
+
+        # Scale the 16-second total and its 1-second reserve to keep the test fast.
+        with patch.object(config, "ONLINE_SUBTITLE_SEARCH_MAX_SECONDS", 0.8), patch.object(
+            online_subtitles, "_SEARCH_RESPONSE_RESERVE_SECONDS", 0.1
+        ), patch.object(online_subtitles, "_load_skill_module", side_effect=load_module):
+            start = time.monotonic()
+            try:
+                response = self.client.get(
+                    f"/api/v1/resources/{resource.id}/subtitles/online/search?keyword=No%20Hit"
+                )
+                elapsed = time.monotonic() - start
+            finally:
+                release_stalled_calls.set()
+
+        self.assertLess(elapsed, 1.6)
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()["data"]
+        self.assertEqual([], data["items"])
+        self.assertEqual(
+            {"subhd": [first_keyword, "Series Title"], "srtku": [first_keyword, "Series Title"]},
+            data["providers"]["query_attempts"],
+        )
+        self.assertEqual(
+            [("subhd", "Series Title", "timeout"), ("srtku", "Series Title", "timeout")],
+            [(error["provider_id"], error["query"], error["reason"]) for error in data["providers"]["errors"]],
+        )
+
     def test_online_search_falls_back_to_resource_title_when_override_has_no_hits(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         def fake_skill_module(module_name):
@@ -494,6 +705,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(2, data["count"])
 
     def test_online_search_accepts_keyword_alias_before_query(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         def fake_skill_module(module_name):
@@ -530,6 +742,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(2, data["count"])
 
     def test_online_search_prioritizes_matching_episode_candidates(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._episode_resource()
 
         def fake_skill_module(module_name):
@@ -582,6 +795,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(["Series Title", "Series Title 2026", "Series Title S02E01"], data["providers"]["query_attempts"]["subhd"][:3])
 
     def test_online_search_accepts_multiple_keywords(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         def fake_skill_module(module_name):
@@ -617,6 +831,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(2, data["count"])
 
     def test_online_search_adds_tv_season_episode_query_candidates(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._episode_resource()
 
         with patch(
@@ -636,6 +851,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertIn("Series Title 第二季 第一集", query_candidates)
 
     def test_online_search_does_not_report_query_used_when_no_provider_hits(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._episode_resource()
 
         def fake_empty_skill_module(module_name):
@@ -662,11 +878,13 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         data = response.get_json()["data"]
         self.assertEqual(0, data["count"])
+        self.assertEqual([], data["providers"]["errors"])
         self.assertEqual({}, data["providers"]["query_used"])
         self.assertIn("No Hit", data["providers"]["query_attempts"]["subhd"])
         self.assertIn("Series Title S02E01", data["providers"]["query_attempts"]["srtku"])
 
     def test_online_search_prioritizes_web_text_subtitles_over_bitmap_subtitles(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         def fake_skill_module(module_name):
@@ -718,6 +936,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual("bitmap_subtitle_not_supported", items[1]["web_player"]["reason"])
 
     def test_online_download_returns_subhd_file_stream(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -737,6 +956,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertIn(b"Hello", response.data)
 
     def test_online_download_extracts_zip_and_returns_real_subtitle_file(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -756,6 +976,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertIn(b"Dialogue:", response.data)
 
     def test_online_download_extracts_nested_zip(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -775,6 +996,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertIn(b"Nested", response.data)
 
     def test_online_download_returns_unsupported_media_for_rar_archive(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -790,6 +1012,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(41566, response.get_json()["code"])
 
     def test_online_download_returns_payload_too_large_for_oversized_subtitle(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         self.app.config["ONLINE_SUBTITLE_EXTRACTED_MAX_BYTES"] = 8
@@ -807,6 +1030,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertIn("too large", response.get_json()["msg"])
 
     def test_online_download_returns_payload_too_large_for_provider_download_limit(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -856,6 +1080,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(41369, response.get_json()["code"])
 
     def test_online_download_provider_exception_returns_diagnostic_bad_gateway(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -1001,8 +1226,13 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
     def test_online_subtitle_7z_archive_extracts_subtitle(self):
         resource = self._resource()
         buffer = io.BytesIO()
-        with py7zr.SevenZipFile(buffer, "w") as archive:
-            archive.writestr(b"1\n00:00:00,000 --> 00:00:01,000\nSeven\n", "feature.srt")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subtitle_path = Path(tmpdir) / "feature.srt"
+            subtitle_path.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nSeven\n")
+            subtitle_path.chmod(0o600)
+            # Archive a real file so py7zr records its owner-readable permissions.
+            with py7zr.SevenZipFile(buffer, "w") as archive:
+                archive.write(subtitle_path, arcname=subtitle_path.name)
 
         result = normalize_downloaded_subtitle_file(
             resource,
@@ -1045,7 +1275,26 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual(40062, response.get_json()["code"])
 
+    def test_online_download_and_bind_reject_disabled_subhd_candidate(self):
+        resource = self._resource()
+        with patch.object(online_subtitles, "_load_skill_module") as load_module:
+            for action, payload in (
+                ("download", {"candidate_id": "subhd:abc123"}),
+                ("bind", {"candidate_id": "subhd:abc123", "confirm": True}),
+            ):
+                with self.subTest(action=action):
+                    response = self.client.post(
+                        f"/api/v1/resources/{resource.id}/subtitles/online/{action}", json=payload,
+                    )
+                    self.assertEqual(400, response.status_code)
+                    self.assertEqual(40062, response.get_json()["code"])
+                    self.assertEqual("SubHD subtitle provider is temporarily disabled", response.get_json()["msg"])
+
+        load_module.assert_not_called()
+        self.assertIsNone(ResourceSubtitle.query.filter_by(resource_id=resource.id).first())
+
     def test_online_bind_requires_manual_confirmation(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         response = self.client.post(
@@ -1057,6 +1306,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(40064, response.get_json()["code"])
 
     def test_online_bind_saves_confirmed_subtitle_and_exposes_stream_url(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -1114,6 +1364,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         web_response.close()
 
     def test_online_bind_rejects_duplicate_candidate_without_user_reselection(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(
@@ -1282,6 +1533,7 @@ class OnlineSubtitleRouteTests(unittest.TestCase):
         self.assertEqual(41369, response.get_json()["code"])
 
     def test_online_bound_subtitle_can_be_set_default_and_removed(self):
+        self.app.config["ONLINE_SUBTITLE_SUBHD_ENABLED"] = True
         resource = self._resource()
 
         with patch(

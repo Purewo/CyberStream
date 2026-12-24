@@ -6,7 +6,7 @@
 
 Storage-agnostic · traceable metadata · real tech specs · first-class native player handoff
 
-[中文](README.md) · [Architecture](docs/ARCHITECTURE.md) · [API Overview](docs/API_OVERVIEW.md) · [Runbook](docs/RUNBOOK.md) · [Test Checklist](docs/TEST_CHECKLIST.md)
+[中文](README.md) · [Architecture](docs/ARCHITECTURE.md) · [API Overview](docs/API_OVERVIEW.md) · [Test Checklist](docs/TEST_CHECKLIST.md)
 
 </div>
 
@@ -24,29 +24,6 @@ It is **not** another Plex / Emby / Jellyfin replacement. It does not aim to mak
 - You care about **where your metadata came from** — what TMDB / Bangumi / NFO / local-fallback contributed, why this candidate ranked first, and which fields you can lock so a future scan won't overwrite them? The review workbench and per-field locks have you covered.
 
 If you're a "good enough" user, this system will feel over-engineered. If you treat your media library as a project to be engineered — welcome.
-
----
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/01-home.png" alt="Home · responsive backdrop and horizontal carousels" /></td>
-    <td width="50%"><img src="docs/screenshots/02-movie-detail.png" alt="Movie detail · real tech-spec badges + seven external players" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Home · backdrop follows the focused title, multi-section horizontal carousels in one viewport</sub></td>
-    <td align="center"><sub>Movie detail · REMUX / 4K / HDR10 / Dolby Atmos badges + 7 one-click external player handoffs</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/03-governance.png" alt="Governance · episode review workbench" /></td>
-    <td width="50%"><img src="docs/screenshots/04-subtitle-manager.png" alt="Subtitle manager · same-folder + online subtitles in one place" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Governance · missing episodes / duplicate numbers / count drift diagnosed at a glance</sub></td>
-    <td align="center"><sub>Subtitle manager · current subs + SubHD / Zimuku online search, candidates ranked srt &gt; unknown &gt; sup</sub></td>
-  </tr>
-</table>
 
 ---
 
@@ -191,7 +168,6 @@ The frontend `API_BASE` lives in `frontend/src/constants/index.ts` and points at
 
 | Topic | Path |
 |---|---|
-| Project handover | [docs/PROJECT_HANDOVER.md](docs/PROJECT_HANDOVER.md) |
 | Project progress | [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md) |
 | **PC client goal (v1)** | [docs/PC_CLIENT_GOAL.md](docs/PC_CLIENT_GOAL.md) |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
@@ -204,7 +180,6 @@ The frontend `API_BASE` lives in `frontend/src/constants/index.ts` and points at
 | Frontend review workbench integration | [docs/FRONTEND_REVIEW_WORKBENCH_INTEGRATION.md](docs/FRONTEND_REVIEW_WORKBENCH_INTEGRATION.md) |
 | Frontend user management integration | [docs/FRONTEND_USER_MANAGEMENT_INTEGRATION.md](docs/FRONTEND_USER_MANAGEMENT_INTEGRATION.md) |
 | Config reference | [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) |
-| Runbook | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
 | Test checklist | [docs/TEST_CHECKLIST.md](docs/TEST_CHECKLIST.md) |
 | Versioning | [docs/VERSIONING.md](docs/VERSIONING.md) |
 | Maintenance todo | [docs/MAINTENANCE_TODO.md](docs/MAINTENANCE_TODO.md) |

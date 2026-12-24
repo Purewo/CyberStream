@@ -61,6 +61,7 @@ def _library_movie_ids(library_id):
         rows = (
             _apply_public_movie_visibility_filter(
                 db.session.query(MediaResource.movie_id)
+                .execution_options(include_hidden_resources=True)
                 .join(Movie, Movie.id == MediaResource.movie_id)
                 .filter(db.or_(*filters))
                 .filter(MediaResource.movie_id.isnot(None))
@@ -228,7 +229,7 @@ def can_current_user_access_movie_id(movie_id):
 def can_current_user_access_resource_id(resource_id):
     if not is_user_management_enabled() or is_admin_request():
         return True
-    resource = db.session.get(MediaResource, str(resource_id))
+    resource = MediaResource.query.filter_by(id=str(resource_id)).first()
     return bool(resource and can_current_user_access_movie_id(resource.movie_id))
 
 

@@ -1,0 +1,150 @@
+package com.purewo.cyberstream.data
+
+import org.json.JSONObject
+import java.util.Locale
+
+data class AuthStatus(
+    val userManagementEnabled: Boolean,
+    val authenticated: Boolean,
+    val role: String?,
+    val userId: Long?,
+    val username: String?,
+    val displayName: String?,
+) {
+    val needsLogin get() = userManagementEnabled && !authenticated
+}
+
+data class UserData(
+    val resourceId: String?,
+    val season: Int?,
+    val episode: Int?,
+    val progressSec: Double,
+    val durationSec: Double,
+) {
+    val fraction get() = if (durationSec > 0) (progressSec / durationSec).coerceIn(0.0, 1.0).toFloat() else 0f
+    val resumable get() = progressSec > 5 && durationSec > 0 && progressSec / durationSec < 0.95
+}
+
+data class SeasonCard(
+    val season: Int,
+    val displayTitle: String?,
+    val overview: String?,
+    /** 服务器代理地址在前，直连 TMDB 的地址只作兜底。 */
+    val posterUrls: List<String>,
+    val fallbackPoster: Boolean,
+) {
+    val posterUrl get() = posterUrls.firstOrNull()
+}
+
+data class Movie(
+    val id: String,
+    val title: String,
+    val originalTitle: String? = null,
+    val rating: Double = 0.0,
+    val year: Int? = null,
+    val overview: String? = null,
+    val genres: List<String> = emptyList(),
+    val country: String? = null,
+    val type: String? = null,
+    val badge: String? = null,
+    val posterUrls: List<String> = emptyList(),
+    val backdropUrls: List<String> = emptyList(),
+    val targetSeason: Int? = null,
+    val userData: UserData? = null,
+    val seasonCards: List<SeasonCard> = emptyList(),
+    val seasonCount: Int = 0,
+    val hasMultiSeason: Boolean = false,
+    val recommendationCardType: String? = null,
+    val updatedAt: String? = null,
+) {
+    /** 同一部剧的多季会拆成多张卡片，列表键需要带季号。 */
+    val key get() = if (targetSeason != null) "$id-S$targetSeason" else id
+    /** 该季有独立海报时优先使用，剧集总海报作兜底。 */
+    fun postersFor(season: Int?): List<String> {
+        val card = seasonCards.firstOrNull { it.season == season }
+        return if (card == null || card.fallbackPoster) posterUrls else (card.posterUrls + posterUrls).distinct()
+    }
+
+    val ratingText get() = if (rating > 0) String.format(Locale.US, "%.1f", rating) else null
+}
+
+/** 保留后端原始 JSON，供播放会话构造读取完整字段。 */
+class Resource(val json: JSONObject) {
+    private val info = json.obj("resource_info")
+    private val display = info?.obj("display")
+    private val file = info?.obj("file")
+    val technical: JSONObject? = info?.obj("technical")
+
+    val id = json.text("id").orEmpty()
+    val filename = file?.text("filename") ?: json.text("filename")
+    val title = display?.text("title") ?: file?.text("filename") ?: json.text("display_label")
+        ?: json.text("filename") ?: "资源 $id"
+    val season = json.int("season") ?: display?.int("season")
+    val episode = display?.int("episode") ?: json.int("episode")
+    val sizeBytes = (json.number("size_bytes") ?: file?.number("size_bytes"))?.toLong()
+    val sourceId = json.int("source_id") ?: file?.obj("storage_source")?.int("id")
+    val sourceName = file?.obj("storage_source")?.text("name") ?: json.text("source_name")
+
+    /** 文件在存储源中的目录，用于区分同名文件。 */
+    val directory = file?.text("relative_path")?.replace('\\', '/')?.substringBeforeLast('/', "")?.trim('/')?.ifEmpty { null }
+}
+
+data class SeasonGroup(
+    val season: Int,
+    val displayTitle: String,
+    val overview: String?,
+    val resourceIds: List<String>,
+    val userData: UserData?,
+)
+
+data class ResourceCatalog(
+    val resources: List<Resource>,
+    val seasons: List<SeasonGroup>,
+) {
+    private val byId = resources.associateBy { it.id }
+    fun resource(id: String?) = id?.let(byId::get)
+    fun inSeason(group: SeasonGroup) = group.resourceIds.mapNotNull(byId::get)
+    val standalone by lazy {
+        val grouped = seasons.flatMapTo(HashSet()) { it.resourceIds }
+        resources.filterNot { it.id in grouped }
+    }
+
+    /** 目标季优先，其次第一个正片季，最后才是特别篇。 */
+    fun defaultSeason(target: Int?): SeasonGroup? =
+        seasons.firstOrNull { it.season == target } ?: seasons.firstOrNull { it.season > 0 } ?: seasons.firstOrNull()
+
+    fun defaultResource(target: Int?): Resource? =
+        defaultSeason(target)?.let(::inSeason)?.firstOrNull() ?: resources.firstOrNull()
+}
+
+data class HistoryItem(
+    val movie: Movie,
+    val resourceId: String,
+    val data: UserData,
+    val episodeLabel: String?,
+    val updatedAt: String?,
+)
+
+data class HomeSection(val key: String, val title: String, val genre: String?, val items: List<Movie>)
+data class HomeData(val hero: Movie?, val sections: List<HomeSection>)
+data class Library(
+    val id: String,
+    val name: String,
+    val description: String?,
+    val movieCount: Int?,
+    val isVirtual: Boolean,
+)
+
+data class FilterOptions(
+    val genres: List<String> = emptyList(),
+    val countries: List<String> = emptyList(),
+    val years: List<Int> = emptyList(),
+    val earlierYearMax: Int? = null,
+)
+
+data class MoviePage(val items: List<Movie>, val hasMore: Boolean)
+data class SubtitleInfo(val name: String, val language: String?, val format: String?, val isDefault: Boolean)
+data class VaultState(val configured: Boolean, val unlocked: Boolean, val locked: Boolean)
+
+/** [exact] 表示用户指定了片源，不再自动换成已下载的其他版本。 */
+data class PlayOptions(val resourceId: String? = null, val startTimeSec: Double = 0.0, val exact: Boolean = false)

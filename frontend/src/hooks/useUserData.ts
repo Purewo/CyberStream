@@ -1,22 +1,38 @@
-import { useState, useEffect, useCallback } from 'react';
-import { movieService, userService, systemService, libraryService, VaultError } from '../api';
-import type { VaultAccessState } from '../api/user';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { userService, systemService, libraryService, VaultError } from '../api';
+import type { VaultAccessState, VaultStatusError } from '../api/user';
 import { Movie, Notification, Library as LibraryType, HistoryItem } from '../types/index';
 import { toast } from '../utils';
 
-export function useUserData() {
+/**
+ * 按当前鉴权作用域（authScopeKey）加载并隔离个人数据与专辑列表。
+ * - authScopeKey === null：未确认登录态或当前未登录，清空数据且不发起请求。
+ * - authScopeKey 变化（登录、退出、切换账号）：递增代际号 requestSeqRef，立即清空旧账号数据，
+ *   并丢弃任何迟到的旧请求响应，防止跨账号残留（尤其是收藏/保险库状态）。
+ */
+export function useUserData(authScopeKey: string | null = 'local') {
   const [favorites, setFavorites] = useState<Movie[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [libraries, setLibraries] = useState<LibraryType[]>([]);
   // 保险库会话态：configured/unlocked/locked + 限额计数。整个 app 共享一份，
   // 详情页/右键菜单/Profile VAULT tab 都从这里读，避免各自重复请求。
-  // null = 没权限（普通用户）或还没拉到。
   const [vaultState, setVaultState] = useState<VaultAccessState | null>(null);
+  const [vaultLoading, setVaultLoading] = useState<boolean>(false);
+  const [vaultError, setVaultError] = useState<VaultStatusError | null>(null);
+
+  const requestSeqRef = useRef(0);
+  const authScopeKeyRef = useRef<string | null>(authScopeKey);
+  authScopeKeyRef.current = authScopeKey;
+
+  const isStale = (seq: number) => seq !== requestSeqRef.current || authScopeKeyRef.current === null;
 
   const refreshLibraries = useCallback(async () => {
+    if (authScopeKeyRef.current === null) return;
+    const seq = requestSeqRef.current;
     try {
       const libs = await libraryService.getLibraries();
+      if (isStale(seq)) return;
       setLibraries(libs);
     } catch (e) {
       console.error(e);
@@ -24,24 +40,60 @@ export function useUserData() {
   }, []);
 
   const refreshVaultStatus = useCallback(async () => {
-    try {
-      const v = await userService.getVaultStatus();
-      setVaultState(v);
-      return v;
-    } catch {
+    if (authScopeKeyRef.current === null) {
       setVaultState(null);
+      setVaultError(null);
+      setVaultLoading(false);
       return null;
+    }
+    const seq = requestSeqRef.current;
+    setVaultLoading(true);
+    try {
+      const res = await userService.getVaultStatusResult();
+      if (isStale(seq)) return null;
+      if (res.ok && res.data) {
+        setVaultState(res.data);
+        setVaultError(null);
+        if (!res.data.unlocked) {
+          setFavorites([]);
+        }
+        return res.data;
+      }
+      setVaultState(null);
+      setVaultError(res.error);
+      setFavorites([]);
+      return null;
+    } catch {
+      if (isStale(seq)) return null;
+      setVaultState(null);
+      setVaultError({
+        kind: 'network',
+        status: 0,
+        message: '网络连接异常，无法获取数据保险库状态',
+      });
+      setFavorites([]);
+      return null;
+    } finally {
+      if (!isStale(seq)) {
+        setVaultLoading(false);
+      }
     }
   }, []);
 
   const refreshFavorites = useCallback(async () => {
+    if (authScopeKeyRef.current === null) return;
+    const seq = requestSeqRef.current;
     const fresh = await userService.getVault();
+    if (isStale(seq)) return;
     setFavorites(fresh);
   }, []);
 
   const refreshHistory = useCallback(async () => {
+    if (authScopeKeyRef.current === null) return;
+    const seq = requestSeqRef.current;
     try {
       const h = await userService.getHistory();
+      if (isStale(seq)) return;
       setHistory(h);
     } catch (e) {
       console.error(e);
@@ -49,28 +101,70 @@ export function useUserData() {
   }, []);
 
   useEffect(() => {
+    const seq = ++requestSeqRef.current;
+    // 无论进入未登录态还是切换账号，立即清空上一账号的个人数据与专辑列表
+    setFavorites([]);
+    setHistory([]);
+    setNotifications([]);
+    setLibraries([]);
+    setVaultState(null);
+    setVaultError(null);
+
+    if (authScopeKey === null) {
+      setVaultLoading(false);
+      return;
+    }
+
     const fetchData = async () => {
+      setVaultLoading(true);
       try {
-        const historyData = await userService.getHistory();
+        const [historyData, vaultRes, notificationsData, librariesData] = await Promise.all([
+          userService.getHistory(),
+          userService.getVaultStatusResult(),
+          systemService.getNotifications(),
+          libraryService.getLibraries(),
+        ]);
+
+        if (seq !== requestSeqRef.current) return;
+
         setHistory(historyData);
-
-        // vault status 先拉——保险库锁着的时候 getVault 会 403，没必要再拉一次空数组
-        const vs = await refreshVaultStatus();
-        if (vs?.unlocked) {
-          await refreshFavorites();
-        }
-
-        const notificationsData = await systemService.getNotifications();
         setNotifications(notificationsData);
-
-        const librariesData = await libraryService.getLibraries();
         setLibraries(librariesData);
+
+        if (vaultRes.ok && vaultRes.data) {
+          setVaultState(vaultRes.data);
+          setVaultError(null);
+          setVaultLoading(false);
+          // vault status 先拉——保险库锁着的时候 getVault 会 403，没必要再拉一次空数组
+          if (vaultRes.data.unlocked) {
+            const favs = await userService.getVault();
+            if (seq !== requestSeqRef.current) return;
+            setFavorites(favs);
+          }
+        } else {
+          setVaultState(null);
+          setVaultError(vaultRes.error);
+          setVaultLoading(false);
+        }
       } catch (e) {
-        console.error("Failed to fetch initial data", e);
+        if (seq !== requestSeqRef.current) return;
+        console.error('Failed to fetch initial data', e);
+        setVaultLoading(false);
+        setVaultError({
+          kind: 'network',
+          status: 0,
+          message: '网络连接异常，无法获取数据保险库状态',
+        });
       }
     };
-    fetchData();
-  }, [refreshFavorites, refreshVaultStatus]);
+
+    void fetchData();
+
+    return () => {
+      // 卸载或 scope 变更前使本轮请求失效
+      requestSeqRef.current += 1;
+    };
+  }, [authScopeKey]);
 
   const handleToggleFavorite = async (movie: Movie) => {
     const isFav = favorites.some(f => f.id === movie.id);
@@ -137,6 +231,6 @@ export function useUserData() {
     history, setHistory, handleClearHistory, handleDeleteHistoryItem, refreshHistory,
     notifications,
     libraries, setLibraries, refreshLibraries,
-    vaultState, refreshVaultStatus, setVaultState,
+    vaultState, vaultLoading, vaultError, refreshVaultStatus, setVaultState,
   };
 }

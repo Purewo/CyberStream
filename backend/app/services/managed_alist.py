@@ -429,8 +429,6 @@ class ManagedOpenListClient(ManagedAListClient):
     _ALIYUNDRIVE_TOKEN_URL = "https://openapi.aliyundrive.com/oauth/access_token"
     _ALIYUNDRIVE_RENEW_API_URL = "https://api.oplist.org/alicloud/renewapi"
     _ALIYUNDRIVE_SCOPES = ("user:base", "file:all:read", "file:all:write")
-    DEFAULT_BAIDUNETDISK_CLIENT_ID = "hq9yQ9w9kR4YHj1kyYafLygVocobh7Sf"
-    DEFAULT_BAIDUNETDISK_CLIENT_SECRET = "YH2VpZcFJHYNnV6vLfHQXDBhcE7ZChyE"
     _BAIDUNETDISK_AUTHORIZE_URL = "https://openapi.baidu.com/oauth/2.0/authorize"
     _BAIDUNETDISK_TOKEN_URL = "https://openapi.baidu.com/oauth/2.0/token"
     _BAIDUNETDISK_RENEW_API_URL = "https://api.oplist.org/baiduyun/renewapi"
@@ -1393,9 +1391,8 @@ class ManagedOpenListClient(ManagedAListClient):
     def _baidunetdisk_oauth_config(self):
         configured_client_id = str(self._config_value("MANAGED_OPENLIST_BAIDUNETDISK_CLIENT_ID", "") or "").strip()
         configured_client_secret = str(self._config_value("MANAGED_OPENLIST_BAIDUNETDISK_CLIENT_SECRET", "") or "").strip()
-        uses_builtin_public_client = not configured_client_id and not configured_client_secret
-        client_id = configured_client_id or self.DEFAULT_BAIDUNETDISK_CLIENT_ID
-        client_secret = configured_client_secret or self.DEFAULT_BAIDUNETDISK_CLIENT_SECRET
+        client_id = configured_client_id
+        client_secret = configured_client_secret
         if (configured_client_id and not configured_client_secret) or (configured_client_secret and not configured_client_id):
             raise ManagedAListError("Baidu Netdisk OAuth credentials are incomplete", code=40060)
         if not client_id or not client_secret:
@@ -1403,7 +1400,7 @@ class ManagedOpenListClient(ManagedAListClient):
         return {
             "client_id": client_id,
             "client_secret": client_secret,
-            "callback_mode": "oob" if uses_builtin_public_client else "redirect",
+            "callback_mode": "redirect",
             "authorize_url": str(
                 self._config_value("MANAGED_OPENLIST_BAIDUNETDISK_AUTHORIZE_URL", self._BAIDUNETDISK_AUTHORIZE_URL)
                 or self._BAIDUNETDISK_AUTHORIZE_URL

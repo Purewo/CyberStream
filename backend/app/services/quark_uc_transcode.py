@@ -1,3 +1,4 @@
+import os
 import hashlib
 import json
 import logging
@@ -55,7 +56,6 @@ _PROFILES = {
         "provider": "QuarkTV",
         "api": "https://open-api-drive.quark.cn",
         "client_id": "d3194e61504e493eb6222857bccfed94",
-        "sign_key": "kw2dvtd7p4t3pjl2d9ed9yc8yej8kw2d",
         "app_ver": "1.8.2.2",
         "channel": "GENERAL",
         "code_api": "http://api.extscreen.com/quarkdrive",
@@ -64,7 +64,6 @@ _PROFILES = {
         "provider": "UCTV",
         "api": "https://open-api-drive.uc.cn",
         "client_id": "5acf882d27b74502b7040b0c65519aa7",
-        "sign_key": "l3srvtd7p42l0d0x1u8d7yc8ye9kki4d",
         "app_ver": "1.7.2.2",
         "channel": "UCTVOFFICIALWEB",
         "code_api": "http://api.extscreen.com/ucdrive",
@@ -155,6 +154,13 @@ class QuarkUCTranscodeClient:
                 code=40074,
                 http_status=400,
             )
+        sign_key = os.environ.get(f"CYBER_{source_type.upper()}_TRANSCODE_SIGN_KEY", "").strip()
+        if not sign_key:
+            raise QuarkUCTranscodeError(
+                "Cloud transcoding signing key is not configured",
+                code=50390,
+                http_status=503,
+            )
         source_config = getattr(source, "config", None) or {}
         if str(source_config.get("auth_state") or "").strip().lower() != "ready":
             raise QuarkUCTranscodeError(
@@ -171,7 +177,7 @@ class QuarkUCTranscodeClient:
                 code=exc.code,
             ) from exc
         addition = self._addition(storage, source_type)
-        profile = _PROFILES[source_type]
+        profile = {**_PROFILES[source_type], "sign_key": sign_key}
         access_token = self._refresh_access_token(profile, storage, addition)
         file_obj = self._find_resource_file(profile, addition, access_token, resource, storage)
         payload = self._request_api_json(

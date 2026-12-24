@@ -1,6 +1,15 @@
 import { ThemeConfig } from '../types';
 
-export const API_BASE = "http://127.0.0.1:5004/api";
+const DEFAULT_API_BASE = "https://pioneer.fan:884/api";
+
+export const API_BASE = import.meta.env.DEV ? "/api" : DEFAULT_API_BASE;
+
+/**
+ * 面向用户展示的真实后端 API 基址（用于「后端服务器」卡片与 MCP 客户端配置）。
+ * 在本地 HTTP 预览代理模式下，实际请求走同源 `/api`，但展示给用户的地址仍为真实线上后端地址。
+ */
+export const DISPLAY_API_BASE =
+  import.meta.env.VITE_CYBER_PREVIEW_DISPLAY_API_BASE || DEFAULT_API_BASE;
 
 export const THEMES: Record<string, ThemeConfig> = { 
   CYBER: { primary: '#00f3ff', secondary: '#bc13fe', bg: '#050505', text: '#ffffff', accent: '#f2ff00' }, 

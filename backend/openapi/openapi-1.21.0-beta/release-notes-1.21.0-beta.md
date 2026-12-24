@@ -22,16 +22,6 @@
 
 - 没有正式 update manifest 或没有可用 CDN 下载项时，`update_available` 不再返回 `true`，避免客户端出现“提示可更新但没有下载按钮”的坏状态；响应仍保留 `warnings` 说明 manifest/download 缺失。
 
-## 外部资源聚合搜索
-
-- 新增 `GET /api/v1/aggregator/sources`、`/search`、`/detail`、`/magnet`，将原 PC 本地桥接的外部影视资源站搜索并入后端统一 API。
-- 每次请求只访问一个 `source`，不会在后端并发遍历全部资源站；`btbtla` 可通过后端配置走本机代理。
-- `detail` / `magnet` 的 HTTP(S) `link` 必须属于所选 `source` 域名；相对链接会按该 source 根地址补全，跨域或本机地址会被拒绝。
-- `magnet` 接口仍允许直接传 `magnet:?` 或 `ed2k://` URI；`detail` 接口不接受这两类非 HTTP 链接。
-- `keyword` 最长 120 字符，`link` 最长 2048 字符，`page` 仅接受 `1..50`，未知 `source` 会在抓取前拒绝。
-- 同一个 `source` 的抓取请求会串行执行；锁等待超时返回 `429`，避免共享 session/proxy 状态被并发请求互相覆盖。
-- 模块化 OpenAPI 新增 `aggregator` 模块，便于前端按领域懒加载契约。
-
 ## 外部 URL scheme
 
 - 后端播放、音频转码和字幕 URL 不再用 `PREFERRED_URL_SCHEME=https` 把公开 HTTP 请求隐式改写成 HTTPS。
@@ -295,10 +285,9 @@
 
 ## 在线字幕搜索稳定性
 
-- 默认在线字幕搜索继续只跑 `subhd`，`srtku` 保持显式慢备用源。
+- 默认并行搜索 `subhd` 和 `srtku`，显式指定 `providers` 时只搜索所选来源。
 - 搜索关键字默认先使用资源展示标题，再使用原名和文件名，避免中文片名资源优先被英文文件名带偏。
-- 显式传入 `srtku` 时后端会实际尝试该备用源，但受独立超时预算限制；超时会记录到 `providers.errors`，并返回 `reason=timeout`。
-- `CYBER_ONLINE_SUBTITLE_SRTKU_SEARCH_TIMEOUT_SECONDS` 默认改为 `5` 秒。
+- SubHD 和 SrtKu 的搜索总预算分别默认 `8` 秒和 `12` 秒，包含所有关键词。后端总预算为 `16` 秒，其中来源工作最多 `15` 秒，预留 `1` 秒合并候选和生成响应。来源超时或访问失败时保留已经取得的候选，并在 `providers.errors` 中记录原因。
 - 在线字幕原始下载、解压、嵌套压缩包和手动上传默认限制为 20MB，ZIP/TAR/7z 默认最多 200 个条目，归档内候选字幕累计默认最多 40MB；SubHD/SrtKu 下载、ZIP/GZip 解压均按限制流式读取，SrtKu 不再在 provider 内自行解压，7z 会先按条目元数据预检并只解压候选文件，超限返回 `413`。可通过 `CYBER_ONLINE_SUBTITLE_DOWNLOAD_MAX_BYTES`、`CYBER_ONLINE_SUBTITLE_EXTRACTED_MAX_BYTES`、`CYBER_ONLINE_SUBTITLE_NESTED_ARCHIVE_MAX_BYTES`、`CYBER_ONLINE_SUBTITLE_ARCHIVE_MAX_ENTRIES`、`CYBER_ONLINE_SUBTITLE_ARCHIVE_TOTAL_MAX_BYTES`、`CYBER_SUBTITLE_MANUAL_UPLOAD_MAX_BYTES` 调整，设为 `0` 可关闭对应限制；WebVTT 转换仍由 `CYBER_SUBTITLE_WEBVTT_CONVERSION_MAX_BYTES` 独立控制。
 - 搜索候选现在固定带 `downloads` 数组，前端可使用 `items[].downloads[].download_index` 调用下载或绑定；SubHD 只有默认入口 `0`。
 - Provider 下载运行时异常会收敛成 `502` 来源错误并返回可读 `msg`，不再统一落到泛化 `50061`。

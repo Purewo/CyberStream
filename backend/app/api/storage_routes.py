@@ -398,6 +398,88 @@ def get_source_health(id):
     return api_response(data=source.to_dict(include_health=True))
 
 
+@storage_bp.after_request
+def prevent_offline_response_caching(response):
+    if request.endpoint in {"storage.create_magnet_offline_download", "storage.set_source_offline_owner"}:
+        response.cache_control.no_store = True
+    return response
+
+
+@storage_bp.route('/storage/offline-download', methods=['POST'])
+def create_magnet_offline_download():
+    from backend.app.models import CloudOfflineTask
+    from backend.app.security import get_current_user
+    from backend.app.services.magnet_offline import MagnetOfflineError, resolve_magnet, validate_request
+    from backend.app.services.offline_access import check_offline_principal, finish_offline_task
+
+    user = get_current_user()
+    task = None
+    result = {}
+    try:
+        source_id, magnet, path = validate_request(request.get_json(silent=True))
+        source = StorageSource.query.filter_by(id=source_id, owner_user_id=user.id).first()
+        if source is None:
+            return api_error(code=40402, msg="Source not found", http_status=404)
+        user_id, session_version = user.id, int(user.session_version)
+
+        def check_access():
+            check_offline_principal(user_id, session_version, source_id)
+
+        check_access()
+        pending_task = CloudOfflineTask(user_id=user_id, source_id=source_id, status="running")
+        db.session.add(pending_task)
+        db.session.commit()
+        task = pending_task
+        check_access()
+        result = resolve_magnet(source, magnet, path, check_access=check_access, user_id=user_id)
+        check_access()
+        result.update(request_id=task.id, user_id=user_id)
+        response = api_response(data=result)
+        finish_offline_task(task, result, "completed")
+        return response
+    except MagnetOfflineError as exc:
+        # A final access check can fail after the upstream task has been submitted.
+        data = {key: result[key] for key in ("task_id", "source_id", "path", "submission_state", "provider") if key in result}
+        data.update(exc.data)
+        if task is not None:
+            finish_offline_task(task, data, "failed", exc.reason)
+            data.update(request_id=task.id, user_id=task.user_id)
+        return api_response(
+            data={**data, "status": "failed", "reason": exc.reason,
+                  "may_continue": data.get("submission_state") in {"submitted", "unknown"}},
+            code=exc.http_status * 100 + 70, msg=exc.message, http_status=exc.http_status,
+        )
+    except Exception:
+        # Do not log upstream exceptions: they can include cookies, login bodies
+        # or the private magnet URL.
+        logger.error("Magnet offline download failed unexpectedly")
+        db.session.rollback()
+        if task is not None:
+            finish_offline_task(task, {}, "failed", "internal_error")
+        return api_error(code=50070, msg="Magnet offline download failed", http_status=500)
+
+
+@storage_bp.route('/storage/sources/<int:id>/offline-owner', methods=['PUT'])
+def set_source_offline_owner(id):
+    from backend.app.models import User
+    from backend.app.services.offline_access import bind_offline_source_owner
+    from backend.app.services.magnet_offline import MagnetOfflineError
+
+    payload = request.get_json(silent=True)
+    user_id = payload.get("user_id") if isinstance(payload, dict) and set(payload) == {"user_id"} else None
+    if type(user_id) is not int or not 0 < user_id < 2**63:
+        return api_error(code=40070, msg="A positive target user_id is required")
+    source = db.session.get(StorageSource, id) if 0 < id < 2**63 else None
+    user = db.session.get(User, user_id)
+    if source is None or user is None:
+        return api_error(code=40402, msg="Source or user not found", http_status=404)
+    try:
+        bind_offline_source_owner(source, user)
+    except MagnetOfflineError as exc:
+        return api_error(code=exc.http_status * 100 + 70, msg=exc.message, http_status=exc.http_status)
+    return api_response(data={"source_id": source.id, "owner_user_id": source.owner_user_id})
+
+
 @storage_bp.route('/storage/provider-types', methods=['GET'])
 def list_provider_types():
     return api_response(data=list_supported_source_types())

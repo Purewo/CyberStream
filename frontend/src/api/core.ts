@@ -2,6 +2,7 @@ import { API_BASE } from '../constants/index';
 import { getApiBase, storage } from '../platform';
 import { Movie, Episode, HistoryItem, Notification, Resource, Genre, TechSpecs, FilterDictionaries } from '../types/index';
 import { formatBytes, toast } from '../utils/index';
+import { resolveSeasonCardTitles } from '../utils/seasonTitle';
 
 // Backwards-compat re-export. `API_BASE` is the static, build-time constant
 // (still consumed by a handful of legacy call sites + the web platform impl);
@@ -329,12 +330,14 @@ const mapSeasonCardToUi = (sc: import('../types/index').SeasonCard, parent: ApiM
   if (!sc.has_distinct_poster && sc.poster_source === 'movie_fallback') {
       resolvedPoster = base.poster_asset_url || base.poster_url;
   }
+  const { title, seasonLabel } = resolveSeasonCardTitles(base.title, sc.season, sc.display_title, sc.title);
 
   return {
     ...base,
     id: `${parent.id}-S${sc.season}`, // Unique ID for UI lists
     target_season: sc.season,
-    title: sc.display_title || base.title,
+    title,
+    season_label: seasonLabel,
     cover_url: resolvedPoster || '',
     poster_url: resolvedScPosterUrl || base.poster_url || '',
     // Season cards don't have distinct asset urls yet, so use base if falling back

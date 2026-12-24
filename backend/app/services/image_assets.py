@@ -139,11 +139,7 @@ def movie_image_local_asset_url(movie, kind: str) -> str | None:
     if not movie_image_original_url(movie, kind):
         return None
 
-    path = movie_image_asset_path(movie.id, kind)
-    public_base_url = _asset_public_base_url()
-    if public_base_url:
-        return f"{public_base_url}{path}"
-    return path
+    return _public_asset_url(movie_image_asset_path(movie.id, kind))
 
 
 def movie_image_asset_url(movie, kind: str) -> str | None:
@@ -227,6 +223,36 @@ def _asset_dir(movie_id: str) -> Path:
 def _asset_public_base_url() -> str | None:
     raw = str(_config_value("IMAGE_ASSET_PUBLIC_BASE_URL", "") or "").strip()
     return raw.rstrip("/") or None
+
+
+def _public_asset_url(path: str) -> str:
+    return f"{_asset_public_base_url() or ''}{path}"
+
+
+def season_poster_asset_urls(movie, season: int, poster_url: str | None) -> dict:
+    """Return the season's proxy URL and original URL, or the series poster chain."""
+    if not poster_url or poster_url == movie.cover:
+        movie_poster = movie_image_asset_urls(movie, "poster")
+        return {
+            "primary_url": movie_poster["primary_url"],
+            "fallback_urls": movie_poster["fallback_urls"],
+        }
+    if season < 0:
+        return {"primary_url": poster_url, "fallback_urls": []}
+
+    local_url = _public_asset_url(f"/api/v1/movies/{movie.id}/seasons/{season}/images/poster")
+    return {
+        "primary_url": local_url,
+        "fallback_urls": [poster_url],
+    }
+
+
+def season_poster_original_url(movie, season: int, *, validate=False) -> str | None:
+    season_metadata = movie.season_metadata.filter_by(season=season).first()
+    original_url = str(season_metadata.poster or "").strip() if season_metadata else ""
+    if not original_url:
+        return None
+    return _validate_source_url(original_url) if validate else original_url
 
 
 def _cdn_asset_url_from_metadata(source_url: str, metadata: dict | None) -> str | None:
@@ -365,7 +391,7 @@ def _load_metadata(movie_id: str, kind: str) -> dict:
 def _write_metadata(movie_id: str, kind: str, data: dict) -> None:
     path = _metadata_path(movie_id, kind)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{kind}.", suffix=".json", dir=str(path.parent))
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, sort_keys=True)
@@ -376,18 +402,20 @@ def _write_metadata(movie_id: str, kind: str, data: dict) -> None:
 
 
 def _cached_path(movie_id: str, kind: str, metadata: dict | None = None) -> Path | None:
+    metadata_path = _metadata_path(movie_id, kind)
+    asset_dir = metadata_path.parent
     metadata = metadata if metadata is not None else _load_metadata(movie_id, kind)
     filename = metadata.get("filename") if isinstance(metadata, dict) else None
     if filename:
-        candidate = (_asset_dir(movie_id) / filename).resolve()
+        candidate = (asset_dir / filename).resolve()
         try:
-            candidate.relative_to(_asset_dir(movie_id))
+            candidate.relative_to(asset_dir)
         except ValueError:
             return None
         if candidate.exists() and candidate.is_file():
             return candidate
 
-    for candidate in sorted(_asset_dir(movie_id).glob(f"{kind}.*")):
+    for candidate in sorted(asset_dir.glob(f"{metadata_path.stem}.*")):
         if candidate.suffix.lower() in EXTENSION_MIMETYPES and candidate.is_file():
             return candidate
     return None
@@ -450,18 +478,18 @@ def _validate_image_signature(path: Path, extension: str) -> None:
 def _proxies_for_url(source_url: str):
     parsed = urlparse(source_url)
     host = (parsed.hostname or "").lower()
-    if host.endswith("tmdb.org"):
+    if host == "tmdb.org" or host.endswith(".tmdb.org"):
         return _config_value("TMDB_PROXIES", None)
     return None
 
 
-def _get_image_response(source_url: str, timeout: float):
+def _get_image_response(session, source_url: str, timeout: float):
     max_redirects = int(_config_value("IMAGE_ASSET_MAX_REDIRECTS", 5))
     current_url = _validate_source_url(source_url)
     headers = {"User-Agent": f"CyberMedia/{getattr(config, 'APP_VERSION', 'unknown')} image-cache"}
 
     for redirect_count in range(max_redirects + 1):
-        response = requests.get(
+        response = session.get(
             current_url,
             stream=True,
             timeout=timeout,
@@ -498,37 +526,40 @@ def _get_image_response(source_url: str, timeout: float):
 
 
 def _fetch_image(source_url: str, target: Path) -> tuple[int, str]:
-    max_bytes = int(_config_value("IMAGE_ASSET_MAX_BYTES", 20 * 1024 * 1024))
     timeout = float(_config_value("IMAGE_ASSET_TIMEOUT_SECONDS", 15))
-    response, final_url = _get_image_response(source_url, timeout)
-    try:
-        response.raise_for_status()
-        extension = _extension_for_response(final_url, response.headers.get("Content-Type"))
-        if target.suffix.lower() != extension:
-            target = target.with_suffix(extension)
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=target.suffix, dir=str(target.parent))
-        bytes_written = 0
+    with requests.Session() as session:
+        session.trust_env = False
+        response, final_url = _get_image_response(session, source_url, timeout)
         try:
-            with os.fdopen(tmp_fd, "wb") as fh:
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    bytes_written += len(chunk)
-                    if bytes_written > max_bytes:
-                        raise MovieImageAssetError("Movie image source is too large", code=50281, http_status=502)
-                    fh.write(chunk)
-            _validate_image_signature(Path(tmp_path), extension)
-            os.replace(tmp_path, target)
+            return _save_image_response(response, final_url, target)
         finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        return bytes_written, target.name
+            response.close()
+
+
+def _save_image_response(response, final_url: str, target: Path) -> tuple[int, str]:
+    max_bytes = int(_config_value("IMAGE_ASSET_MAX_BYTES", 20 * 1024 * 1024))
+    response.raise_for_status()
+    extension = _extension_for_response(final_url, response.headers.get("Content-Type"))
+    target = target.with_suffix(extension)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=target.suffix, dir=str(target.parent))
+    bytes_written = 0
+    try:
+        with os.fdopen(tmp_fd, "wb") as fh:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                bytes_written += len(chunk)
+                if bytes_written > max_bytes:
+                    raise MovieImageAssetError("Movie image source is too large", code=50281, http_status=502)
+                fh.write(chunk)
+        _validate_image_signature(Path(tmp_path), extension)
+        os.replace(tmp_path, target)
     finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    return bytes_written, target.name
 
 
 def resolve_movie_image_asset(movie, kind: str, *, refresh=False) -> MovieImageAsset:
@@ -536,9 +567,27 @@ def resolve_movie_image_asset(movie, kind: str, *, refresh=False) -> MovieImageA
         raise MovieImageAssetError("Unsupported movie image kind", code=40082, http_status=400)
 
     source_url = _validate_source_url(_movie_image_source(movie, kind))
-    source_info = movie_image_source_info(movie, kind)
-    metadata = _load_metadata(movie.id, kind)
-    cached = _cached_path(movie.id, kind, metadata)
+    return _resolve_cached_image(
+        movie.id, kind, source_url, f"movie.{kind}", movie_image_source_info(movie, kind),
+        refresh=refresh,
+        on_download=lambda: sync_movie_image_asset_to_cdn(movie, kind, force=True),
+    )
+
+
+def resolve_season_poster_asset(movie, season: int, refresh=False) -> MovieImageAsset:
+    source_url = season_poster_original_url(movie, season, validate=True)
+    if not source_url:
+        raise MovieImageAssetError("Season poster source is empty", code=40480, http_status=404)
+    return _resolve_cached_image(
+        movie.id, f"seasons/{season}/poster", source_url, "season.poster", None, refresh=refresh,
+    )
+
+
+def _resolve_cached_image(
+    movie_id, cache_key, source_url, source, source_info, *, refresh, on_download=None,
+) -> MovieImageAsset:
+    metadata = _load_metadata(movie_id, cache_key)
+    cached = _cached_path(movie_id, cache_key, metadata)
     max_age_seconds = int(_config_value("IMAGE_ASSET_CACHE_MAX_AGE_SECONDS", 24 * 60 * 60))
 
     if cached and metadata.get("source_url") == source_url and not _is_truthy(refresh):
@@ -546,15 +595,15 @@ def resolve_movie_image_asset(movie, kind: str, *, refresh=False) -> MovieImageA
             path=cached,
             mimetype=_mimetype_for_path(cached),
             cache_status="hit",
-            source=f"movie.{kind}",
+            source=source,
             max_age_seconds=max_age_seconds,
         )
 
-    target = _asset_dir(movie.id) / f"{kind}.jpg"
+    target = _metadata_path(movie_id, cache_key).with_suffix(".jpg")
     try:
         size, filename = _fetch_image(source_url, target)
-        saved_path = _asset_dir(movie.id) / filename
-        _write_metadata(movie.id, kind, {
+        saved_path = target.with_name(filename)
+        _write_metadata(movie_id, cache_key, {
             "source_url": source_url,
             "filename": filename,
             "mimetype": _mimetype_for_path(saved_path),
@@ -562,35 +611,29 @@ def resolve_movie_image_asset(movie, kind: str, *, refresh=False) -> MovieImageA
             "updated_at": int(time.time()),
             "source_info": source_info,
         })
-        if supercdn_auto_upload_images_enabled():
-            sync_movie_image_asset_to_cdn(movie, kind, force=True)
+        if on_download and supercdn_auto_upload_images_enabled():
+            on_download()
         return MovieImageAsset(
             path=saved_path,
             mimetype=_mimetype_for_path(saved_path),
             cache_status="miss" if not cached else "refresh",
-            source=f"movie.{kind}",
+            source=source,
             max_age_seconds=max_age_seconds,
         )
-    except MovieImageAssetError:
+    except (MovieImageAssetError, requests.RequestException, OSError) as e:
         if cached:
             return MovieImageAsset(
                 path=cached,
                 mimetype=_mimetype_for_path(cached),
                 cache_status="stale",
-                source=f"movie.{kind}",
+                source=source,
                 max_age_seconds=max_age_seconds,
             )
-        raise
-    except requests.RequestException as e:
-        if cached:
-            return MovieImageAsset(
-                path=cached,
-                mimetype=_mimetype_for_path(cached),
-                cache_status="stale",
-                source=f"movie.{kind}",
-                max_age_seconds=max_age_seconds,
-            )
-        raise MovieImageAssetError(f"Failed to fetch movie image: {e}", code=50282, http_status=502) from e
+        if isinstance(e, MovieImageAssetError):
+            raise
+        if isinstance(e, requests.RequestException):
+            raise MovieImageAssetError(f"Failed to fetch movie image: {e}", code=50282, http_status=502) from e
+        raise MovieImageAssetError("Failed to write image cache", code=50083, http_status=500) from e
 
 
 def get_movie_image_cache_status(movie, kind: str) -> dict:

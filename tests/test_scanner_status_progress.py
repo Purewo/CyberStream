@@ -61,6 +61,58 @@ class ScannerStatusProgressTests(unittest.TestCase):
         finally:
             scanner._finish_scan_session()
 
+    def test_targeted_rescan_keeps_totals_when_every_video_is_known(self):
+        scanner = CyberScanner()
+        scanner._begin_scan_session(current_source="Archive")
+        try:
+            provider = _DirectorySkippingProvider()
+            files = scanner._phase_1_index(provider, start_path="good")
+            with patch("backend.app.services.scanner.db.is_file_processed", return_value=True) as known:
+                entities = scanner._phase_2_group(files, source_id=1)
+            known.assert_called_once_with(1, "good/Movie.2024.1080p.mkv")
+            self.assertFalse(entities)
+            scanner._phase_3_process(entities, source_id=1, app_instance=None, provider=provider)
+        finally:
+            scanner._finish_scan_session()
+
+        status = scanner.get_status()
+        self.assertEqual("Archive", status["current_source"])
+        self.assertEqual("/good", status["current_path"])
+        self.assertTrue(status["total_files_known"])
+        for key in ("discovered_files", "total_files", "indexed_dirs"):
+            self.assertEqual(1, status[key], key)
+        self.assertEqual(0, status["processed_files"])
+
+    def test_finish_clears_active_work_and_next_session_resets_summary(self):
+        scanner = CyberScanner()
+        scanner._begin_scan_session("Archive")
+        try:
+            started = scanner.get_status()["started_at"]
+            scanner._update_progress(total_items=3, total_items_known=True, processed_items=1,
+                                     processed_files=2, total_files=4, total_files_known=True,
+                                     indexed_dirs=1, discovered_files=4, current_path="/films")
+            scanner._mark_processing_started("task", "Movie", "films/movie.mkv", 1)
+        finally:
+            scanner._finish_scan_session()
+
+        status = scanner.get_status()
+        self.assertEqual(("idle", "idle"), (status["status"], status["phase"]))
+        self.assertEqual(("", "", []), (status["current_item"], status["current_file"], status["active_items"]))
+        self.assertEqual(started, status["started_at"])
+        self.assertEqual((3, 1, 2), (status["total_items"], status["processed_items"], status["processed_files"]))
+        self.assertTrue(status["total_items_known"])
+
+        scanner._begin_scan_session("Next")
+        try:
+            fresh = scanner.get_status()
+            self.assertEqual("Next", fresh["current_source"])
+            self.assertEqual("", fresh["current_path"])
+            for key in ("total_files", "processed_files", "total_items", "processed_items", "indexed_dirs",
+                        "discovered_files", "total_items_known", "total_files_known"):
+                self.assertFalse(fresh[key], key)
+        finally:
+            scanner._finish_scan_session()
+
     def test_group_and_process_progress_fields_are_exposed(self):
         scanner = CyberScanner()
         scanner._begin_scan_session(current_source="Test Source")

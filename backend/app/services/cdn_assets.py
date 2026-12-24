@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin
@@ -13,6 +14,8 @@ from backend import config
 
 
 logger = logging.getLogger(__name__)
+_BUCKET_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_OBJECT_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class SuperCDNAssetError(Exception):
@@ -74,11 +77,13 @@ def supercdn_auto_upload_subtitles_enabled() -> bool:
 
 
 class SuperCDNClient:
-    def __init__(self):
+    def __init__(self, *, bucket: str | None = None):
         self.base_url = str(_config_value("SUPERCDN_URL", "") or "").strip().rstrip("/")
         self.token = str(_config_value("SUPERCDN_TOKEN", "") or "").strip()
+        proxy = str(_config_value("SUPERCDN_PROXY_URL", "") or "").strip()
+        self.proxies = {"http": proxy, "https": proxy} if proxy else None
         self.timeout = float(_config_value("SUPERCDN_TIMEOUT_SECONDS", 20) or 20)
-        self.bucket = str(_config_value("SUPERCDN_BUCKET", "") or "").strip()
+        self.bucket = bucket if bucket is not None else str(_config_value("SUPERCDN_BUCKET", "") or "").strip()
         self.route_profile = str(_config_value("SUPERCDN_ROUTE_PROFILE", "china_all") or "china_all").strip()
 
         if not self.base_url:
@@ -102,9 +107,10 @@ class SuperCDNClient:
             self._api_url(path),
             headers=merged_headers,
             timeout=self.timeout,
+            proxies=self.proxies,
             **kwargs,
         )
-        if response.status_code >= 400:
+        if response.status_code >= 400 or (method == "DELETE" and not 200 <= response.status_code < 300):
             raise SuperCDNAssetError(
                 _response_error_message(response),
                 code="supercdn_request_failed",
@@ -120,6 +126,7 @@ class SuperCDNClient:
             self._api_url(f"/api/v1/asset-buckets/{slug}"),
             headers=self._headers(),
             timeout=self.timeout,
+            proxies=self.proxies,
         )
         if response.status_code == 404:
             return None
@@ -180,6 +187,23 @@ class SuperCDNClient:
                 data=fields,
                 files=files,
             )
+
+    def delete_file(self, logical_path: str, *, delete_remote: bool):
+        if not _BUCKET_SLUG.fullmatch(self.bucket):
+            raise SuperCDNAssetError("Invalid Super CDN bucket slug", code="supercdn_invalid_bucket")
+        if not isinstance(logical_path, str) or any(
+            not _OBJECT_SEGMENT.fullmatch(segment) or segment in {".", ".."}
+            for segment in logical_path.split("/")
+        ):
+            raise SuperCDNAssetError("Invalid Super CDN object path", code="supercdn_invalid_object_path")
+        if type(delete_remote) is not bool:
+            raise SuperCDNAssetError("delete_remote must be a boolean", code="supercdn_invalid_delete_remote")
+
+        return self._request(
+            "DELETE", f"/api/v1/asset-buckets/{self.bucket}/objects",
+            params={"path": logical_path, "delete_remote": "true" if delete_remote else "false"},
+            allow_redirects=False,
+        )
 
     def warmup(self, logical_path: str):
         if not _truthy(_config_value("SUPERCDN_WARMUP_AFTER_UPLOAD", False)):
@@ -276,6 +300,46 @@ def upload_file_to_supercdn(
     if record["public_url"] and record["public_url"] not in record["urls"]:
         record["urls"].insert(0, record["public_url"])
     return record
+
+
+def delete_file_from_supercdn(logical_path: str, *, bucket: str | None = None, delete_remote: bool = True) -> dict:
+    slug = str(_config_value("SUPERCDN_BUCKET", "") or "").strip() if bucket is None else bucket
+    result = {"provider": "supercdn", "bucket": slug, "logical_path": logical_path, "status": "failed", "error": None}
+
+    def failure(code, message, response_status=None):
+        result["error"] = {"code": code, "msg": message, "response_status": response_status}
+        return result
+
+    if not isinstance(slug, str):
+        return failure("supercdn_invalid_bucket", "Invalid Super CDN bucket slug")
+    try:
+        payload = SuperCDNClient(bucket=slug).delete_file(logical_path, delete_remote=delete_remote)
+    except SuperCDNAssetError as exc:
+        if exc.response_status == 404 and str(exc).strip().lower() == "bucket object not found":
+            result["status"] = "not_found"
+            return result
+        message = "Super CDN rejected the object deletion" if exc.response_status is not None else str(exc)
+        return failure(exc.code, message, exc.response_status)
+    except requests.Timeout:
+        return failure("supercdn_delete_timeout", "Super CDN deletion request timed out")
+    except ValueError:
+        return failure("supercdn_invalid_delete_response", "Invalid Super CDN deletion response")
+    except requests.RequestException:
+        return failure("supercdn_delete_request_failed", "Super CDN deletion request failed")
+
+    if (not isinstance(payload, dict) or payload.get("bucket") != slug
+            or payload.get("logical_path") != logical_path or payload.get("deleted_local") is not True):
+        return failure("supercdn_invalid_delete_response", "Super CDN did not confirm deletion of the requested object")
+
+    remote = payload.get("remote", [])
+    if not isinstance(remote, list) or any(
+        not isinstance(target, dict) or target.get("status") not in ("deleted", "not_found")
+        for target in remote
+    ):
+        result["status"] = "partial"
+        return failure("supercdn_remote_delete_unconfirmed", "One or more remote deletions were not confirmed")
+    result["status"] = "deleted"
+    return result
 
 
 def _response_error_message(response) -> str:

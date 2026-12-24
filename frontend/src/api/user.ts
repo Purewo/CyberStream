@@ -13,6 +13,21 @@ export interface VaultAccessState {
   pin_changes_remaining_today: number;
 }
 
+export type VaultStatusErrorKind = 'unauthorized' | 'forbidden' | 'network' | 'error';
+
+export interface VaultStatusError {
+  kind: VaultStatusErrorKind;
+  status: number;
+  code?: number;
+  message: string;
+}
+
+export interface VaultStatusResult {
+  ok: boolean;
+  data: VaultAccessState | null;
+  error: VaultStatusError | null;
+}
+
 /** 抛给 UI 层用的 vault 错误。code 是后端业务码（40340 等）；http 是 HTTP 状态码。 */
 export class VaultError extends Error {
   code?: number;
@@ -31,7 +46,7 @@ export const userService = {
       // 后端默认 page_size=20、上限 100。普通用户历史不会超过几十条，
       // 一次拉满 100 比做客户端翻页 UI 简单很多；上限内能完整覆盖大多数
       // 用户。真有重度用户超过 100 条时才考虑加载更多按钮。
-      const data = await fetchApi<any>('/v1/user/history?page_size=100');
+      const data = await fetchApi<any>('/v1/user/history?page_size=100', { cache: 'no-store' });
       if (!data) return [];
 
       let items: any[] = [];
@@ -48,16 +63,16 @@ export const userService = {
         const movieInfo = item.movie || item; 
         const movie = mapApiMovieToUi(movieInfo);
         
-        const updatedAt = item.updated_at || item.created_at || new Date().toISOString();
+        const updatedAt = item.last_watched || item.updated_at || item.created_at || new Date(0).toISOString();
         let dateObj = new Date(updatedAt);
-        if (isNaN(dateObj.getTime())) dateObj = new Date();
+        if (isNaN(dateObj.getTime())) dateObj = new Date(0);
         
         // Spec 1.16.0-beta uses position_sec and total_duration
         const progress = Number(item.position_sec || item.progress || 0);
         const duration = Number(item.total_duration || item.duration || movie.duration || 0);
 
         // Find matched season_card for history item
-        const targetSeason = item.season || movie.target_season;
+        const targetSeason = item.season ?? movie.target_season;
         if (targetSeason !== undefined && movie.season_cards) {
             const sc = movie.season_cards.find(c => c.season === targetSeason);
             if (sc) {
@@ -75,13 +90,13 @@ export const userService = {
         return {
           ...movie,
           target_season: targetSeason,
-          user_data: { ...(movie.user_data || {}), season: item.season || movie.user_data?.season, episode: item.episode || movie.user_data?.episode, episode_label: item.episode_label || movie.user_data?.episode_label } as any,
+          user_data: { ...(movie.user_data || {}), season: item.season ?? movie.user_data?.season, episode: item.episode ?? movie.user_data?.episode, episode_label: item.episode_label || movie.user_data?.episode_label } as any,
           resourceId: item.resource_id, 
           progress: progress,
           duration: duration, 
           time_str: dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           date: dateObj.toLocaleDateString(),
-          updated_at: updatedAt
+          updated_at: dateObj.toISOString()
         } as HistoryItem;
       }).sort((a, b) => new Date(b.updated_at!).getTime() - new Date(a.updated_at!).getTime());
     } catch (e) {
@@ -155,6 +170,7 @@ export const userService = {
     const url = `${getApiBase()}/v1/user/favorites/${movieId}`;
     const res = await fetch(url, {
       method: isFavorite ? 'DELETE' : 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
     });
     if (!res.ok) {
@@ -179,13 +195,69 @@ export const userService = {
   // 后端把"收藏"和"保险库"是同一份数据：要读写收藏（GET/POST/DELETE
   // /user/favorites）必须先在保险库会话里解锁（POST /vault/unlock）。
   // 规则：
-  //   - 用户系统关闭时：default 作用域临时视为默认管理员，能看到入口和状态
-  //   - 用户系统开启后：只允许已登录管理员访问保险库
+  //   - 用户系统关闭时：本地默认作用域直接可用
+  //   - 用户系统开启后：所有已登录且启用的账号均可访问自己的保险库
   //   - 不论哪种模式都要先设置 6 位 PIN，再用 PIN 解锁会话
   //   - 24h 滚动窗口最多改 10 次 PIN，第 11 次会触发锁定（locked=true）
-  // 错误码：403 = 没权限调（普通用户）；423 = locked 状态；400 = PIN 校验失败
+  // 错误码：401 = 登录失效；403 = 无权限；423 = locked 状态；400 = PIN 校验失败
+  getVaultStatusResult: async (): Promise<VaultStatusResult> => {
+    const res = await fetchApiRaw<VaultAccessState>('/v1/user/vault/status', {
+      cache: 'no-store',
+    });
+    if (res.ok && res.data) {
+      return { ok: true, data: res.data, error: null };
+    }
+    if (res.status === 401) {
+      return {
+        ok: false,
+        data: null,
+        error: {
+          kind: 'unauthorized',
+          status: 401,
+          code: res.code,
+          message: res.msg || '登录状态已失效，请重新登录',
+        },
+      };
+    }
+    if (res.status === 403) {
+      return {
+        ok: false,
+        data: null,
+        error: {
+          kind: 'forbidden',
+          status: 403,
+          code: res.code,
+          message: res.msg || '当前账号暂无数据保险库访问权限',
+        },
+      };
+    }
+    if (res.status === 0) {
+      return {
+        ok: false,
+        data: null,
+        error: {
+          kind: 'network',
+          status: 0,
+          code: res.code,
+          message: '网络连接异常，无法获取数据保险库状态',
+        },
+      };
+    }
+    return {
+      ok: false,
+      data: null,
+      error: {
+        kind: 'error',
+        status: res.status,
+        code: res.code,
+        message: res.msg || `数据保险库状态加载失败 (HTTP ${res.status})`,
+      },
+    };
+  },
+
   getVaultStatus: async (): Promise<VaultAccessState | null> => {
-    return await fetchApi<VaultAccessState>('/v1/user/vault/status');
+    const res = await userService.getVaultStatusResult();
+    return res.data;
   },
 
   setVaultPin: async (req: { newPin: string; currentPin?: string }): Promise<VaultAccessState | null> => {

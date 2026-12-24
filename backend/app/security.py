@@ -1,18 +1,27 @@
 import hmac
+import ipaddress
 import re
+from urllib.parse import urlsplit
 
-from flask import current_app, g, request, session
+from flask import current_app, g, has_request_context, request, session
+from sqlalchemy import inspect
 
 from backend.app.extensions import db
 from backend.app.utils.response import api_error
 
 ADMIN_ROLE = "admin"
+MCP_INTERNAL_PRINCIPAL = "cyberstream.mcp.principal"
+_MCP_INTERNAL_MARKER = object()
 
+
+UUID_PATTERN = r"[0-9a-fA-F-]{36}"
+SEASON_POSTER_GET_PATTERN = re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/seasons/\d+/images/poster$")
 
 PUBLIC_GET_PATH_PATTERNS = (
     re.compile(r"^/api/v1/resources/[^/]+/stream$"),
     re.compile(r"^/api/v1/resources/[^/]+/audio-transcode$"),
     re.compile(r"^/api/v1/movies/[^/]+/images/(?:poster|backdrop)$"),
+    SEASON_POSTER_GET_PATTERN,
 )
 
 PUBLIC_DOCUMENTATION_GET_PATH_PATTERNS = (
@@ -37,19 +46,20 @@ AUTH_PUBLIC_PATHS = {
     "/api/v1/auth/me",
 }
 
-UUID_PATTERN = r"[0-9a-fA-F-]{36}"
-
 NORMAL_USER_GET_PATTERNS = (
     re.compile(r"^/api/v1/homepage$"),
     re.compile(r"^/api/v1/featured$"),
     re.compile(r"^/api/v1/recommendations$"),
     re.compile(r"^/api/v1/filters$"),
     re.compile(r"^/api/v1/movies$"),
+    re.compile(r"^/api/v1/movies/missing-episodes$"),
     re.compile(rf"^/api/v1/movies/{UUID_PATTERN}$"),
     re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/recommendations$"),
     re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/resources$"),
     re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/seasons$"),
+    re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/missing-episodes$"),
     re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/images/(?:poster|backdrop)$"),
+    SEASON_POSTER_GET_PATTERN,
     re.compile(r"^/api/v1/libraries$"),
     re.compile(r"^/api/v1/libraries/favorites(?:$|/(?:movies|featured|recommendations|filters))"),
     re.compile(r"^/api/v1/libraries/\d+$"),
@@ -193,6 +203,135 @@ def _authenticate_api_token():
     return False
 
 
+def authenticate_mcp_admin_token(supplied):
+    if not is_api_auth_enabled():
+        return False
+    expected = _configured_token()
+    if not expected or not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        return False
+    g.current_user = None
+    g.auth_role = ADMIN_ROLE
+    g.auth_via = "api_token"
+    return True
+
+
+def _is_loopback(value):
+    try:
+        address = ipaddress.ip_address(value or "")
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def mcp_loopback_host():
+    host = urlsplit(request.host_url).hostname
+    return host == "localhost" or _is_loopback(host)
+
+
+def _local_mcp_management():
+    if not _is_loopback(request.remote_addr) or not mcp_loopback_host():
+        return False
+    if "Forwarded" in request.headers:
+        return False
+    if any(key.startswith("X-Forwarded-") for key in request.headers.keys()):
+        return bool(
+            current_app.config.get("TRUST_PROXY_HEADERS")
+            and current_app.config.get("PROXY_FIX_X_FOR", 1)
+            and request.headers.get("X-Forwarded-For")
+        )
+    return True
+
+
+def _require_mcp_management():
+    from backend.app.api.mcp_routes import allowed_origin
+
+    if not allowed_origin(management=True):
+        return api_error(code=40385, msg="Origin is not allowed for MCP", http_status=403)
+
+    personal = request.path in {"/api/v1/mcp/me", "/api/v1/mcp/me/token"}
+    if is_user_management_enabled():
+        authenticated = _load_session_user() if personal else (_authenticate_api_token() or _load_session_user())
+    else:
+        authenticated = authenticate_mcp_admin_token(_request_token())
+        if not authenticated and not is_api_auth_enabled() and _local_mcp_management():
+            g.auth_role = ADMIN_ROLE
+            g.auth_via = "local"
+            authenticated = True
+    if not authenticated:
+        return api_error(code=40100, msg="Authentication required", http_status=401)
+    if not personal and not is_admin_request():
+        return api_error(code=40310, msg="Admin permission required", http_status=403)
+    return None
+
+
+def mcp_internal_auth(principal):
+    # HTTP headers are mapped to HTTP_* entries and cannot construct this identity marker.
+    return (_MCP_INTERNAL_MARKER, principal)
+
+
+def get_mcp_internal_principal():
+    marker = request.environ.get(MCP_INTERNAL_PRINCIPAL)
+    if isinstance(marker, tuple) and len(marker) == 2 and marker[0] is _MCP_INTERNAL_MARKER:
+        return marker[1]
+    return None
+
+
+def _require_mcp_tool_principal(principal):
+    from backend.app.models import User
+    from backend.app.services.mcp_scopes import ADMIN_SCOPES, PRIVATE_FAVORITES, RESOURCE_CLEANUP, USER_MANAGE
+
+    if principal.user_id is not None:
+        user = db.session.get(User, principal.user_id)
+        if user is None or not user.is_enabled or not is_user_management_enabled():
+            return api_error(code=40100, msg="Account is no longer active", http_status=401)
+        g.current_user = user
+        g.auth_role = user.role
+    else:
+        g.auth_role = principal.role
+    g.auth_via = principal.auth_via
+    scoped = principal.scopes is not None
+    if scoped:
+        g.mcp_token_scopes = principal.scopes
+        if principal.tool_scope not in principal.scopes or (
+            principal.tool_scope in ADMIN_SCOPES and not is_admin_request()
+        ):
+            return api_error(code=40310, msg="MCP scope permission required", http_status=403)
+    if principal.target_user_id is not None:
+        if not is_admin_request() or not is_user_management_enabled() or (
+            scoped and USER_MANAGE not in principal.scopes
+        ):
+            return api_error(code=40310, msg="Admin permission required", http_status=403)
+        target = db.session.get(User, principal.target_user_id)
+        if target is None or not target.is_enabled:
+            return api_error(code=40490, msg="Active account not found", http_status=404)
+        from backend.app.services.audit import record_audit
+
+        record_audit("mcp.user.access", target_type="user", target_id=target.id,
+                     details={"endpoint": request.endpoint, "method": request.method},
+                     outcome="requested", commit=True)
+        g.current_user = target
+        g.auth_role = target.role
+    if scoped and is_user_management_enabled() and principal.tool_scope not in ADMIN_SCOPES:
+        # Personal tools use account visibility and personal preferences, including for admins.
+        g.auth_role = User.ROLE_USER
+    if (
+        principal.vault_pin_version is not None and principal.target_user_id in (None, principal.user_id)
+        and (not scoped or PRIVATE_FAVORITES in principal.scopes)
+    ):
+        from backend.app.services.vault import restore_mcp_vault_access
+
+        restore_mcp_vault_access(principal.vault_pin_version)
+    if request.endpoint == "storage.create_magnet_offline_download" and not g.current_user:
+        return api_error(code=40100, msg="An authenticated personal account is required", http_status=401)
+    if request.endpoint == "library.delete_resource_indexes" and principal.tool_scope == RESOURCE_CLEANUP:
+        return None  # The route authorizes each resource for this account.
+    if is_admin_request() or _is_user_management_public_request():
+        return None
+    if request.endpoint != "storage.create_magnet_offline_download" and not _normal_user_can_access_route():
+        return api_error(code=40310, msg="Admin permission required", http_status=403)
+    return _enforce_visibility_for_normal_user()
+
+
 def _load_session_user():
     user_id = session.get("user_id")
     if not user_id:
@@ -271,6 +410,20 @@ def _normal_user_can_access_route():
     return False
 
 
+def personal_resource_view_user_id():
+    if not has_request_context() or not is_user_management_enabled():
+        return None
+    user = get_current_user()
+    if user is None:
+        return None
+    # Administrators keep an unrestricted view for management, while their
+    # catalogue and playback requests respect their personal hiding choices.
+    if is_admin_request() and not _normal_user_can_access_route():
+        return None
+    # ORM reads can call this while the user is expired after a commit.
+    return inspect(user).identity[0]
+
+
 def _enforce_visibility_for_normal_user():
     if is_admin_request() or not is_user_management_enabled():
         return None
@@ -321,6 +474,41 @@ def _require_user_session():
 
 def require_api_token():
     _reset_request_auth()
+
+    internal_principal = get_mcp_internal_principal()
+    if internal_principal is not None:
+        return _require_mcp_tool_principal(internal_principal)
+    if request.path == "/api/v1/mcp":
+        return None  # The transport authenticates Bearer tokens before dispatch.
+    if _request_token().startswith("csmcp_") or str(request.headers.get("X-Cyber-API-Token", "")).strip().startswith("csmcp_"):
+        return api_error(code=40180, msg="MCP credentials are only accepted at /api/v1/mcp", http_status=401)
+    if request.endpoint == "mcp.copy_personal_token" and request.method == "POST":
+        if (
+            not is_user_management_enabled()
+            or "Authorization" in request.headers
+            or "X-Cyber-API-Token" in request.headers
+            or not _load_session_user()
+        ):
+            return api_error(code=40100, msg="Personal account session required", http_status=401)
+        return None
+    if request.method != "OPTIONS" and (
+        request.path in {"/api/v1/mcp/me", "/api/v1/mcp/me/token"}
+        or request.path.startswith("/api/v1/admin/mcp/")
+    ):
+        return _require_mcp_management()
+
+    # These operations must belong to a real account, even when a shared admin
+    # API token or playback ticket would otherwise pass global authentication.
+    offline_download = request.endpoint == "storage.create_magnet_offline_download" and request.method == "POST"
+    offline_owner = request.endpoint == "storage.set_source_offline_owner" and request.method == "PUT"
+    if offline_download or offline_owner:
+        if not is_user_management_enabled():
+            return api_error(code=50370, msg="Account login must be enabled for cloud offline downloads", http_status=503)
+        if not _load_session_user():
+            return api_error(code=40100, msg="Account login required; shared tokens are not accepted", http_status=401)
+        if offline_owner and not is_admin_request():
+            return api_error(code=40310, msg="Admin permission required", http_status=403)
+        return None
 
     if is_user_management_enabled():
         return _require_user_session()

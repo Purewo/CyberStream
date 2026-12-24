@@ -99,6 +99,12 @@ VIAddVersionKey "LegalCopyright"   "© 2026 ${APP_PUBLISHER}"
 ; 主程序是必装的；快捷方式 / 开始菜单是可选项
 Section "${APP_NAME} 主程序" SecMain
   SectionIn RO
+
+  ; 静默安装不经过目录页，写文件前必须再查一次占用
+  Call EnsureFilesWritable
+
+  ; 覆盖安装：只替换程序文件，不清理安装目录，也不碰用户数据
+  SetOverwrite on
   SetOutPath "$INSTDIR"
 
   File "${STAGING_DIR}\${APP_EXE}"
@@ -106,6 +112,10 @@ Section "${APP_NAME} 主程序" SecMain
 
   !if "${VARIANT}" == "full"
     File "${STAGING_DIR}\cyber-backend.exe"
+  !else
+    ; 从完整版换到精简版：移除旧 sidecar，避免留下不匹配的后端程序
+    Delete "$INSTDIR\cyber-backend.exe"
+    Delete "$INSTDIR\cyber-backend-x86_64-pc-windows-msvc.exe"
   !endif
 
   ; 写注册表 + 卸载入口
@@ -224,6 +234,44 @@ Function EnsureAppSubdir
   ${EndIf}
   Pop $1
   Pop $0
+
+  Call EnsureFilesWritable
+FunctionEnd
+
+; 覆盖前确认目标目录里的程序文件没有被占用。只检查即将替换的文件，不结束任何
+; 进程：其他目录的便携版等同名进程不受影响，正在播放的内容也不会被强行中断。
+; 目录页调用时取消会停在该页；安装阶段取消则在写入任何文件之前中止。
+!macro CheckWritable FILE
+  ${If} ${FileExists} "$INSTDIR\${FILE}"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${FILE}" a
+    ${If} ${Errors}
+      StrCpy $1 "${FILE}"
+    ${Else}
+      FileClose $0
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function EnsureFilesWritable
+  Push $0
+  Push $1
+  check:
+    StrCpy $1 ""
+    !insertmacro CheckWritable "${APP_EXE}"
+    !insertmacro CheckWritable "libmpv-2.dll"
+    !insertmacro CheckWritable "cyber-backend.exe"
+    !insertmacro CheckWritable "cyber-backend-x86_64-pc-windows-msvc.exe"
+    ${If} $1 != ""
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(FILES_IN_USE_PROMPT)" /SD IDCANCEL IDRETRY check
+      SetErrorLevel 2
+      Pop $1
+      Pop $0
+      Abort
+    ${EndIf}
+  ClearErrors
+  Pop $1
+  Pop $0
 FunctionEnd
 
 Function .onInit
@@ -231,20 +279,4 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "$(ERR_NEEDS_X64)"
     Abort
   ${EndIf}
-
-  ; 先把当前可能在跑的进程统统杀掉，避免新安装写文件时被旧 sidecar / shell
-  ; 锁住报「无法打开要写入的文件」。这一步无论有没有旧安装都要做 —— 用户
-  ; 可能从快捷方式启动了应用，或者上次安装的 uninstall.exe 没有 kill 逻辑。
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}" /T'
-  nsExec::ExecToLog 'taskkill /F /IM "cyber-backend.exe" /T'
-  nsExec::ExecToLog 'taskkill /F /IM "cyber-backend-x86_64-pc-windows-msvc.exe" /T'
-  Sleep 1500
-
-  ; 检测旧版本，触发静默卸载
-  ReadRegStr $0 HKLM "${UNINST_KEY}" "UninstallString"
-  ${If} $0 != ""
-    MessageBox MB_YESNO|MB_ICONQUESTION "$(EXISTING_INSTALL_PROMPT)" /SD IDYES IDNO done
-    ExecWait '"$0" /S _?=$INSTDIR'
-  ${EndIf}
-  done:
 FunctionEnd

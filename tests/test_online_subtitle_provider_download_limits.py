@@ -34,6 +34,7 @@ class FakeSubhdSession:
     def __init__(self, download_response):
         self.download_response = download_response
         self.get_calls = []
+        self.post_calls = []
 
     def get(self, url, **kwargs):
         self.get_calls.append((url, kwargs))
@@ -44,6 +45,9 @@ class FakeSubhdSession:
         return self.download_response
 
     def post(self, url, **kwargs):
+        self.post_calls.append((url, kwargs))
+        if url.endswith("/prepare-download"):
+            return FakeResponse(payload={"success": True, "url": "/down/temporary-id"})
         return FakeResponse(payload={
             "success": True,
             "pass": True,
@@ -84,6 +88,10 @@ class OnlineSubtitleProviderDownloadLimitTests(unittest.TestCase):
         self.assertEqual("download_too_large", result["reason"])
         self.assertTrue(response.closed)
         self.assertTrue(session.get_calls[-1][1]["stream"])
+        self.assertEqual(session.post_calls[0][1]["json"], {"sid": "candidate"})
+        submit = session.post_calls[1][1]
+        self.assertEqual(submit["json"]["sid"], "sid-1")
+        self.assertEqual(submit["headers"]["Referer"], f"{subhd_core.BASE}/down/temporary-id")
 
     def test_srtku_stops_streaming_and_removes_partial_oversized_file(self):
         response = FakeResponse(

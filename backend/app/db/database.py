@@ -45,7 +45,10 @@ SEASON_METADATA_FIELDS = (
     'poster',
     'episode_count',
     'aired_episode_count',
+    'episode_air_dates',
 )
+
+SERIES_METADATA_FIELDS = ('series_status', 'in_production', 'next_episode_to_air')
 
 
 class MovieDatabaseAdapter:
@@ -245,6 +248,8 @@ class MovieDatabaseAdapter:
                     air_date=source_item.air_date,
                     poster=source_item.poster,
                     episode_count=source_item.episode_count,
+                    aired_episode_count=source_item.aired_episode_count,
+                    episode_air_dates=source_item.episode_air_dates,
                     metadata_edited_at=source_item.metadata_edited_at,
                 )
                 db.session.add(target_item)
@@ -524,6 +529,7 @@ class MovieDatabaseAdapter:
             return {"msg": "Error"}
 
     def _apply_movie_metadata(self, movie, meta_data, overwrite=False):
+        self.sync_movie_series_metadata(movie, meta_data)
         locked_fields = set(movie.get_locked_fields()) if movie.id else set()
 
         for field in MOVIE_METADATA_FIELDS:
@@ -575,7 +581,23 @@ class MovieDatabaseAdapter:
 
         return updated_fields, unchanged_fields
 
-    def sync_movie_season_metadata(self, movie, season_items, prune_missing=False):
+    def sync_movie_series_metadata(self, movie, meta_data):
+        for field in SERIES_METADATA_FIELDS:
+            if field in meta_data:
+                setattr(movie, field, meta_data[field])
+
+    def change_movie_metadata_identity(self, movie, tmdb_id):
+        if movie.tmdb_id == tmdb_id:
+            return
+        movie.tmdb_id = tmdb_id
+        movie.airing_metadata_refreshed_at = None
+        for field in SERIES_METADATA_FIELDS:
+            setattr(movie, field, None)
+        for season in movie.season_metadata.all():
+            season.aired_episode_count = None
+            season.episode_air_dates = None
+
+    def sync_movie_season_metadata(self, movie, season_items, prune_missing=False, *, schedule_only=False):
         if season_items is None:
             return {"upserted": 0, "deleted": 0}
 
@@ -601,9 +623,14 @@ class MovieDatabaseAdapter:
 
             changed = False
             for field, value in normalized.items():
-                if value in (None, '', []):
+                previous = getattr(season_metadata, field)
+                if schedule_only and field in {'title', 'overview', 'poster'} and previous:
                     continue
-                if getattr(season_metadata, field) == value:
+                if value in (None, '', []) and not (
+                    schedule_only and field in {'aired_episode_count', 'episode_air_dates'}
+                ):
+                    continue
+                if previous == value:
                     continue
                 setattr(season_metadata, field, value)
                 changed = True
@@ -629,7 +656,7 @@ class MovieDatabaseAdapter:
             season = int(season_value)
         except (TypeError, ValueError):
             return None
-        if season <= 0:
+        if season < 0:
             return None
 
         normalized = {"season": season}
@@ -638,6 +665,8 @@ class MovieDatabaseAdapter:
             if field in {'episode_count', 'aired_episode_count'}:
                 try:
                     value = int(value) if value not in (None, '') else None
+                    if value is not None and value < 0:
+                        value = None
                 except (TypeError, ValueError):
                     value = None
             elif isinstance(value, str):

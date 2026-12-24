@@ -1,8 +1,9 @@
+import { episodeTitle, specialTitle } from '../episodeTitle';
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { motion } from 'motion/react';
 import { ChevronLeft, Play, Pause, Volume2, VolumeX, Lock, Maximize, Minimize, BoxSelect, Scan, Activity, LayoutGrid, Server, HardDrive, Captions, Settings, Trash2, Star, Upload, ExternalLink } from 'lucide-react';
 import { Movie, PlayOptions, Episode } from '../types';
-import { movieService, userService, resourceService } from '../api';
+import { movieService, userService, resourceService, getSubtitleCandidateProviderId, getSubtitleProviderLabel, summarizeOnlineSubtitleSearch, type OnlineSubtitleSearchSummary } from '../api';
 import { getApiBase } from '../platform';
 import { formatDuration, toast } from '../utils';
 import { SciFiProgressRing, EcgLoading } from './ui/CyberComponents';
@@ -144,6 +145,10 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
              }
         }
         setSubtitleSearchKeyword(movie.title || '');
+        setSubtitleSearchSummary(null);
+        setSubtitleSearchHasSearched(false);
+        setSubtitleSearchError(null);
+        setSubtitleProviderFilter('all');
 
         // Fetch subtitle settings for this resource
         const fetchSettings = async () => {
@@ -175,7 +180,10 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
   const [activeSubtitleId, setActiveSubtitleId] = useState<string | null>(null);
   const [activeCues, setActiveCues] = useState<any[]>([]);
   const [isSearchingSubtitles, setIsSearchingSubtitles] = useState(false);
-  const [subtitleSearchResults, setSubtitleSearchResults] = useState<any[]>([]);
+  const [subtitleSearchSummary, setSubtitleSearchSummary] = useState<OnlineSubtitleSearchSummary | null>(null);
+  const [subtitleSearchHasSearched, setSubtitleSearchHasSearched] = useState(false);
+  const [subtitleSearchError, setSubtitleSearchError] = useState<string | null>(null);
+  const [subtitleProviderFilter, setSubtitleProviderFilter] = useState<string>('all');
   const [subtitleSearchLoading, setSubtitleSearchLoading] = useState(false);
   const [subtitleSearchKeyword, setSubtitleSearchKeyword] = useState(movie.title || '');
   const [previewSubtitleBlobUrl, setPreviewSubtitleBlobUrl] = useState<string | null>(null);
@@ -466,6 +474,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
 
   const episodeGroups = useMemo(() => {
      const groups: Record<string, import('../types').Resource[]> = {};
+     const hasNumberedEpisodes = currentSeasonItems.some(item => (item.resource_info?.display?.episode ?? item.episode) != null);
      let undefinedCount = 0;
      currentSeasonItems.forEach((res) => {
          let epNum = res.resource_info?.display?.episode ?? res.episode;
@@ -474,6 +483,13 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
          const isExplicitSeries = movie?.type === 'series' || movie?.type === 'tv' || !!movie?.season || !!movie?.has_multi_season_content || (resourceGroups?.summary?.season_count || 0) > 0;
          const isEffectivelySeries = isExplicitSeries || currentSeasonItems.length > 2;
          const isMovie = !isEffectivelySeries;
+         // An explicit title on an unnumbered special outranks digits in the filename.
+         const special = specialTitle(res, epNum, isExplicitSeries || res.season != null ||
+             hasNumberedEpisodes);
+         if (special) {
+             (groups['SP_TITLE_' + special] ??= []).push(res);
+             return;
+         }
          
          if (epNum === undefined || epNum === null) {
              // Standard S01E02 / s1e2
@@ -517,13 +533,15 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
          groups[epKey].push(res);
      });
      return groups;
-  }, [currentSeasonItems]);
+  }, [currentSeasonItems, movie, resourceGroups]);
 
   const sortedEpisodeEntries = useMemo(() => {
      return Object.entries(episodeGroups).sort(([a], [b]) => {
          const numA = parseInt(a);
          const numB = parseInt(b);
          if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+         if (!isNaN(numA)) return -1;
+         if (!isNaN(numB)) return 1;
          return a.localeCompare(b);
      });
   }, [episodeGroups]);
@@ -1121,11 +1139,19 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
   const handleSearchSubtitles = async () => {
     if (!currentEpisode) return;
     setSubtitleSearchLoading(true);
+    setSubtitleSearchError(null);
+    setSubtitleProviderFilter('all');
     try {
         const results = await movieService.searchOnlineSubtitles(currentEpisode.id, subtitleSearchKeyword);
-        setSubtitleSearchResults(results?.items || []);
+        setSubtitleSearchSummary(summarizeOnlineSubtitleSearch(results));
+        setSubtitleSearchHasSearched(true);
     } catch (e) {
         console.error(e);
+        const msg = e instanceof Error && e.message ? e.message : '在线字幕搜索请求失败，请稍后重试';
+        setSubtitleSearchError(msg);
+        setSubtitleSearchSummary(null);
+        setSubtitleSearchHasSearched(true);
+        toast.error(msg);
     } finally {
         setSubtitleSearchLoading(false);
     }
@@ -1809,34 +1835,142 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                                                                 {subtitleSearchLoading ? '...' : 'SEARCH'}
                                                             </button>
                                                         </div>
-                                                        <div className="max-h-[200px] overflow-y-auto custom-scrollbar flex flex-col gap-1 mt-1">
-                                                            {subtitleSearchResults.map(res => (
-                                                                <div key={res.id} className="flex flex-col p-1.5 border border-white/5 rounded hover:bg-white/5">
-                                                                    <span className="text-xs text-white truncate" title={res.title || res.film_name}>{res.title || res.film_name}</span>
-                                                                    <div className="flex justify-between items-center mt-1">
-                                                                        <span className="text-[9px] text-gray-500">{Array.isArray(res.language) ? res.language.join(', ') : (typeof res.language === 'string' ? res.language : (res.language?.label || res.language?.name || res.language?.code || ''))}</span>
-                                                                        <div className="flex gap-2">
+                                                        {(() => {
+                                                            const allItems = subtitleSearchSummary?.items ?? [];
+                                                            const providers = subtitleSearchSummary?.providers ?? [];
+                                                            const issues = subtitleSearchSummary?.issues ?? [];
+                                                            const visibleItems = subtitleProviderFilter === 'all'
+                                                                ? allItems
+                                                                : allItems.filter((item) => getSubtitleCandidateProviderId(item) === subtitleProviderFilter);
+                                                            const selectedMeta = subtitleProviderFilter === 'all'
+                                                                ? null
+                                                                : providers.find((p) => p.providerId === subtitleProviderFilter) ?? null;
+
+                                                            return (
+                                                                <>
+                                                                    {subtitleSearchLoading && (
+                                                                        <div className="text-[11px] text-primary/80 text-center py-2">
+                                                                            正在同时搜索 SubHD 与 SrtKu…
+                                                                        </div>
+                                                                    )}
+
+                                                                    {!subtitleSearchLoading && subtitleSearchError && (
+                                                                        <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5 flex items-center justify-between gap-2">
+                                                                            <span className="leading-snug">{subtitleSearchError}</span>
                                                                             <button
-                                                                                onClick={() => handlePreviewSubtitle(res)}
-                                                                                disabled={previewLoadingId === res.id}
-                                                                                className={`text-[9px] px-2 py-0.5 rounded border transition-colors ${previewSubtitleCandidateId === res.id ? 'bg-green-500/20 text-green-400 border-green-500/30 font-bold' : 'bg-white/5 text-gray-300 border-white/10 hover:bg-white/10'}`}
+                                                                                type="button"
+                                                                                onClick={handleSearchSubtitles}
+                                                                                className="shrink-0 text-[10px] px-1.5 py-0.5 border border-red-400/40 rounded text-red-200 hover:bg-red-500/20"
                                                                             >
-                                                                                {previewLoadingId === res.id ? '...' : (previewSubtitleCandidateId === res.id ? 'USING' : 'PREVIEW')}
-                                                                            </button>
-                                                                            <button
-                                                                                onClick={() => handleBindSubtitle(res)}
-                                                                                className="text-[9px] bg-primary/20 text-primary px-2 py-0.5 rounded border border-primary/30 hover:bg-primary/40"
-                                                                            >
-                                                                                BIND
+                                                                                重试
                                                                             </button>
                                                                         </div>
+                                                                    )}
+
+                                                                    {!subtitleSearchLoading && !subtitleSearchError && subtitleSearchHasSearched && providers.length > 0 && (
+                                                                        <div className="flex flex-wrap gap-1">
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => setSubtitleProviderFilter('all')}
+                                                                                className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors ${
+                                                                                    subtitleProviderFilter === 'all'
+                                                                                        ? 'border-primary bg-primary/20 text-primary font-bold'
+                                                                                        : 'border-white/10 bg-white/5 text-gray-400 hover:text-white'
+                                                                                }`}
+                                                                            >
+                                                                                全部 ({allItems.length})
+                                                                            </button>
+                                                                            {providers.map((p) => {
+                                                                                const active = subtitleProviderFilter === p.providerId;
+                                                                                const nameCls = p.providerId === 'subhd' ? 'text-blue-400' : p.providerId === 'srtku' ? 'text-green-400' : 'text-gray-200';
+                                                                                const statusCls = p.status === 'timeout' ? 'text-amber-300' : p.status === 'error' ? 'text-red-400' : p.status === 'ok' ? 'text-gray-200' : 'text-gray-500';
+                                                                                return (
+                                                                                    <button
+                                                                                        key={p.providerId}
+                                                                                        type="button"
+                                                                                        onClick={() => setSubtitleProviderFilter(p.providerId)}
+                                                                                        className={`text-[10px] px-1.5 py-0.5 rounded border transition-colors flex items-center gap-1 ${
+                                                                                            active
+                                                                                                ? 'border-primary bg-primary/15'
+                                                                                                : p.status === 'timeout'
+                                                                                                    ? 'border-amber-500/35 bg-amber-500/5'
+                                                                                                    : p.status === 'error'
+                                                                                                        ? 'border-red-500/35 bg-red-500/5'
+                                                                                                        : 'border-white/10 bg-white/5 hover:border-white/25'
+                                                                                        }`}
+                                                                                    >
+                                                                                        <span className={nameCls}>{p.label}</span>
+                                                                                        <span className={statusCls}>{p.statusText}</span>
+                                                                                    </button>
+                                                                                );
+                                                                            })}
+                                                                        </div>
+                                                                    )}
+
+                                                                    {!subtitleSearchLoading && !subtitleSearchError && subtitleSearchHasSearched && issues.length > 0 && (
+                                                                        <div className="text-[10px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1 leading-snug">
+                                                                            {issues.map((i) => i.issueText).join('，')}
+                                                                            {allItems.length > 0 ? '，已保留其余来源结果。' : '，请稍后重试。'}
+                                                                        </div>
+                                                                    )}
+
+                                                                    <div className="max-h-[200px] overflow-y-auto custom-scrollbar flex flex-col gap-1 mt-1">
+                                                                        {!subtitleSearchLoading && visibleItems.map((res) => {
+                                                                            const pid = getSubtitleCandidateProviderId(res);
+                                                                            const providerLabel = getSubtitleProviderLabel(pid);
+                                                                            return (
+                                                                                <div key={res.id} className="flex flex-col p-1.5 border border-white/5 rounded hover:bg-white/5">
+                                                                                    <span className="text-xs text-white truncate" title={res.title || res.film_name}>{res.title || res.film_name}</span>
+                                                                                    <div className="flex justify-between items-center mt-1 gap-1">
+                                                                                        <div className="flex items-center gap-1.5 min-w-0">
+                                                                                            <span className={`text-[9px] px-1 py-0.5 rounded bg-white/5 border border-white/10 shrink-0 ${
+                                                                                                pid === 'subhd' ? 'text-blue-400' : pid === 'srtku' ? 'text-green-400' : 'text-gray-400'
+                                                                                            }`}>
+                                                                                                {providerLabel}
+                                                                                            </span>
+                                                                                            <span className="text-[9px] text-gray-500 truncate">{Array.isArray(res.language) ? res.language.join(', ') : (typeof res.language === 'string' ? res.language : (res.language?.label || res.language?.name || res.language?.code || ''))}</span>
+                                                                                        </div>
+                                                                                        <div className="flex gap-1.5 shrink-0">
+                                                                                            <button
+                                                                                                onClick={() => handlePreviewSubtitle(res)}
+                                                                                                disabled={previewLoadingId === res.id}
+                                                                                                className={`text-[9px] px-2 py-0.5 rounded border transition-colors ${previewSubtitleCandidateId === res.id ? 'bg-green-500/20 text-green-400 border-green-500/30 font-bold' : 'bg-white/5 text-gray-300 border-white/10 hover:bg-white/10'}`}
+                                                                                            >
+                                                                                                {previewLoadingId === res.id ? '...' : (previewSubtitleCandidateId === res.id ? 'USING' : 'PREVIEW')}
+                                                                                            </button>
+                                                                                            <button
+                                                                                                onClick={() => handleBindSubtitle(res)}
+                                                                                                className="text-[9px] bg-primary/20 text-primary px-2 py-0.5 rounded border border-primary/30 hover:bg-primary/40"
+                                                                                            >
+                                                                                                BIND
+                                                                                            </button>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                        {!subtitleSearchLoading && !subtitleSearchError && subtitleSearchHasSearched && visibleItems.length === 0 && (
+                                                                            <div className="text-[11px] text-gray-400 text-center py-2 px-1">
+                                                                                {selectedMeta
+                                                                                    ? selectedMeta.status === 'timeout'
+                                                                                        ? `${selectedMeta.label} 请求超时，未返回结果`
+                                                                                        : selectedMeta.status === 'error'
+                                                                                            ? `${selectedMeta.label} 搜索出错，未返回结果`
+                                                                                            : `${selectedMeta.label} 没有匹配字幕`
+                                                                                    : issues.length > 0
+                                                                                        ? '未获取到可用字幕，请稍后重试'
+                                                                                        : '搜索完成，未找到匹配字幕'}
+                                                                            </div>
+                                                                        )}
+                                                                        {!subtitleSearchLoading && !subtitleSearchError && !subtitleSearchHasSearched && (
+                                                                            <div className="text-[11px] text-gray-500 text-center py-2">
+                                                                                输入关键词并点击 SEARCH 搜索 SubHD 与 SrtKu
+                                                                            </div>
+                                                                        )}
                                                                     </div>
-                                                                </div>
-                                                            ))}
-                                                            {!subtitleSearchLoading && subtitleSearchResults.length === 0 && (
-                                                                <div className="text-xs text-gray-500 text-center py-2">No results</div>
-                                                            )}
-                                                        </div>
+                                                                </>
+                                                            );
+                                                        })()}
                                                     </div>
                                                 ) : (
                                                     <div className="max-h-[250px] overflow-y-auto custom-scrollbar flex flex-col pointer-events-auto gap-1">
@@ -1894,7 +2028,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                                                             <button
                                                                 onClick={() => {
                                                                     setIsSearchingSubtitles(true);
-                                                                    if(subtitleSearchResults.length === 0) handleSearchSubtitles();
+                                                                    if (!subtitleSearchHasSearched) handleSearchSubtitles();
                                                                 }}
                                                                 className="w-full text-left px-2 py-1.5 text-xs rounded truncate transition-colors hover:bg-white/5 text-gray-300 flex justify-between items-center"
                                                             >
@@ -2167,11 +2301,13 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                     >
                         {currentEpEntries.map(([ep, sources]) => {
                             const isPlaying = sources.some(s => s.id === currentEpisode?.id);
+                            const customTitle = sources.map(source => episodeTitle(source)).find(Boolean);
                             const isWide = ep === 'movie' || ep.length > 4 || isNaN(Number(ep));
                             
                             return (
-                                <div key={ep} className={`relative group/epbtn ${isWide ? 'col-span-full' : ''}`}>
+                                <div key={ep} className={`relative group/epbtn ${isWide || customTitle ? 'col-span-full' : ''}`}>
                                     <button
+                                        title={customTitle}
                                         onMouseEnter={(e) => {
                                             const rect = e.currentTarget.getBoundingClientRect();
                                             setHoveredEpInfo({ ep, sources, rect });
@@ -2182,7 +2318,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                                         }}
                                         className={`
                                             relative flex flex-col items-center justify-center rounded-lg border transition-all duration-300 w-full h-full group
-                                            ${isWide ? 'px-3 py-2.5 text-left items-start justify-start' : 'aspect-square backdrop-blur-sm overflow-hidden'}
+                                            ${isWide ? 'px-3 py-2.5 text-left items-start justify-start' : customTitle ? 'min-h-12 px-3 py-2' : 'aspect-square backdrop-blur-sm overflow-hidden'}
                                             ${isPlaying 
                                                 ? 'bg-gradient-to-br from-primary/20 to-primary/5 border-primary/70 text-primary shadow-[0_0_15px_rgba(var(--color-primary-rgb),0.3),inset_1px_1px_3px_rgba(255,255,255,0.3)] scale-[1.02]' 
                                                 : 'bg-gradient-to-br from-white/5 to-transparent border-white/10 text-gray-300 shadow-[4px_4px_10px_rgba(0,0,0,0.5),inset_1px_1px_1px_rgba(255,255,255,0.05)] hover:from-white/10 hover:to-white/5 hover:border-white/30 hover:text-white hover:-translate-y-0.5 hover:shadow-[6px_6px_15px_rgba(0,0,0,0.6),inset_1px_1px_2px_rgba(255,255,255,0.1)]'
@@ -2273,8 +2409,8 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                                             </div>
                                             );
                                         })() : (
-                                            <span className="font-['Orbitron'] font-semibold z-10 flex items-center gap-2 text-xs">
-                                                {ep}
+                                            <span className={customTitle ? "z-10 line-clamp-2 break-all px-1 text-xs leading-tight" : "font-['Orbitron'] font-semibold z-10 text-xs"}>
+                                                {customTitle || ep}
                                             </span>
                                         )}
                                     </button>

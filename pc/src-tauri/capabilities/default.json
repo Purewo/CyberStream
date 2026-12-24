@@ -10,6 +10,6 @@
     "shell:allow-open",
     "dialog:default",
     "store:default",
-    "clipboard-manager:default"
+    "clipboard-manager:allow-write-text"
   ]
 }

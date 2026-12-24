@@ -96,6 +96,31 @@ class TMDBSearchRankingTests(unittest.TestCase):
         self.assertTrue(urls)
         self.assertTrue(all(url.endswith("/search/multi") for url in urls))
 
+    def test_strict_matches_punctuated_titles_only_for_correct_title_and_year(self):
+        scraper = self.build_scraper()
+        result = {
+            "id": 594767,
+            "media_type": "movie",
+            "title": "雷霆沙赞！众神之怒",
+            "original_title": "Shazam! Fury of the Gods",
+            "release_date": "2023-03-17",
+        }
+        with patch.object(scraper, "_get", return_value={"results": [result]}):
+            for query in ("Shazam Fury of the Gods", "雷霆沙赞：众神之怒", "雷霆沙赞 众神之怒"):
+                with self.subTest(query=query):
+                    self.assertEqual("movie/594767", scraper.search_movie(
+                        query, 2023, strict=True, media_type_hint="movie"
+                    ))
+            self.assertIsNone(scraper.search_movie("Shazam Fury of the Gods", 2022, strict=True))
+            self.assertIsNone(scraper.search_movie("Another Movie!", 2023, strict=True))
+
+    def test_compare_text_collapses_punctuation_and_whitespace(self):
+        scraper = self.build_scraper()
+        for mark in "-_.:!?！？：，,;；'‘’\"“”·…。、—（）()《》":
+            with self.subTest(mark=mark):
+                self.assertEqual("a b", scraper._normalize_compare_text(f"  A{mark}\t  B "))
+        self.assertIsNone(scraper._score_result({"title": "Other"}, "！？", strict=True))
+
     def test_strict_requires_exact_title_and_year(self):
         scraper = self.build_scraper()
 
@@ -344,6 +369,15 @@ class TMDBSearchRankingTests(unittest.TestCase):
 
         self.assertEqual("tv/88319", details["tmdb_id"])
         self.assertEqual([
+            {
+                "season": 0,
+                "title": "特别篇",
+                "overview": None,
+                "air_date": "2011-07-10",
+                "poster": "",
+                "episode_count": 5,
+                "aired_episode_count": 1,
+            },
             {
                 "season": 1,
                 "title": "第 1 季",

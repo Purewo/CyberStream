@@ -24,6 +24,349 @@
     }
   ],
   "paths": {
+    "/api/v1/movies/missing-episodes": {
+      "get": {
+        "summary": "Scan visible series for missing episodes",
+        "description": "Uses the current account's catalog visibility. Dates after as_of_date are excluded from missing episodes. Failed online refreshes fall back to local metadata.",
+        "operationId": "scanMissingEpisodes",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "movie_id",
+            "in": "query",
+            "description": "Optional UUID of a series to inspect.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "only_missing",
+            "in": "query",
+            "description": "Filter the library scan to series with known missing episodes. Single-series queries always return the complete report.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "auto refreshes ongoing or unknown TMDB series with a six-hour default TTL. true bypasses the TTL and false reads local metadata.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "true",
+                "false"
+              ],
+              "default": "auto"
+            }
+          },
+          {
+            "name": "include_specials",
+            "in": "query",
+            "description": "Include season 0 in the scan.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Missing episode report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissingEpisodesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Visible series not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/movies/{id}/missing-episodes": {
+      "get": {
+        "summary": "Inspect one series for missing episodes",
+        "description": "Uses the current account's catalog visibility. Dates after as_of_date are excluded from missing episodes. Failed online refreshes fall back to local metadata.",
+        "operationId": "getMovieMissingEpisodes",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": [
+          "Library"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "only_missing",
+            "in": "query",
+            "description": "Filter the library scan to series with known missing episodes. Single-series queries always return the complete report.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "auto refreshes ongoing or unknown TMDB series with a six-hour default TTL. true bypasses the TTL and false reads local metadata.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "true",
+                "false"
+              ],
+              "default": "auto"
+            }
+          },
+          {
+            "name": "include_specials",
+            "in": "query",
+            "description": "Include season 0 in the scan.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Missing episode report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissingEpisodesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Visible series not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/movies/{id}/seasons/{season}/images/poster": {
+      "get": {
+        "summary": "Get a cached season poster",
+        "operationId": "getSeasonPosterAsset",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": [
+          "Library"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "season",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "Refresh the server cache before serving the poster.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1",
+                "true",
+                "yes"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached poster",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Cyber-Image-Cache": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/gif": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "302": {
+            "description": "Upstream fetch failed. Redirect to the original poster URL.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Poster cache entry has not changed"
+          },
+          "404": {
+            "description": "Movie or season poster not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/": {
       "get": {
         "summary": "✅ [验证通过] 健康检查",
@@ -231,291 +574,6 @@
           }
         },
         "security": []
-      }
-    },
-    "/api/v1/aggregator/sources": {
-      "get": {
-        "summary": "获取聚合搜索资源站列表",
-        "description": "返回已注册的外部影视资源站、展示优先级和默认来源。",
-        "operationId": "getAggregatorSources",
-        "x-lifecycle-status": "beta",
-        "tags": [
-          "Aggregator"
-        ],
-        "responses": {
-          "200": {
-            "description": "资源站配置",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/aggregator/search": {
-      "get": {
-        "summary": "搜索外部影视资源",
-        "description": "在指定资源站中搜索影视资源。每次请求只访问一个 source。",
-        "operationId": "searchAggregatorResources",
-        "x-lifecycle-status": "beta",
-        "tags": [
-          "Aggregator"
-        ],
-        "parameters": [
-          {
-            "name": "keyword",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 120
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "description": "资源站 key；不传时使用后端默认来源。",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "bt7274",
-                "btbtla",
-                "rarbt",
-                "yinfans",
-                "renrenys",
-                "hdzu",
-                "4kzhinan"
-              ]
-            }
-          },
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 50,
-              "default": 1
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "搜索结果",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "缺少 keyword、参数超出限制、page 无效或 source 不受支持",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "所选 source 正在处理其他请求",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "资源站抓取失败",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/aggregator/detail": {
-      "get": {
-        "summary": "获取外部影视资源详情",
-        "description": "从指定资源站解析搜索结果链接对应的详情。",
-        "operationId": "getAggregatorResourceDetail",
-        "x-lifecycle-status": "beta",
-        "tags": [
-          "Aggregator"
-        ],
-        "parameters": [
-          {
-            "name": "link",
-            "in": "query",
-            "required": true,
-            "description": "搜索结果返回的详情链接。相对链接会按 source 根地址补全；绝对 URL 必须属于所选 source 的域名。bt7274 兼容直接传数字 ID。",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 2048
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "description": "资源站 key；不传时使用后端默认来源。",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "bt7274",
-                "btbtla",
-                "rarbt",
-                "yinfans",
-                "renrenys",
-                "hdzu",
-                "4kzhinan"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "资源详情",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "缺少 link、参数超出限制、link 域名不被允许或 source 不受支持",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "所选 source 正在处理其他请求",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "资源站抓取失败",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/aggregator/magnet": {
-      "get": {
-        "summary": "解析外部影视资源磁力链接",
-        "description": "从指定资源站的资源链接解析 magnet 信息。",
-        "operationId": "getAggregatorResourceMagnet",
-        "x-lifecycle-status": "beta",
-        "tags": [
-          "Aggregator"
-        ],
-        "parameters": [
-          {
-            "name": "link",
-            "in": "query",
-            "required": true,
-            "description": "搜索结果返回的下载链接、同 source 域名下的 HTTP(S) 链接，或直接的 magnet/ed2k URI。跨 source 域名 URL 会被拒绝。",
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 2048
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "description": "资源站 key；不传时使用后端默认来源。",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "bt7274",
-                "btbtla",
-                "rarbt",
-                "yinfans",
-                "renrenys",
-                "hdzu",
-                "4kzhinan"
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "磁力链接解析结果",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "缺少 link、参数超出限制、HTTP(S) link 域名不被允许或 source 不受支持",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "所选 source 正在处理其他请求",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "资源站抓取失败",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
       }
     },
     "/api/v1/featured": {
@@ -3569,6 +3627,85 @@
         }
       }
     },
+    "/api/v1/resources/delete-index": {
+      "post": {
+        "summary": "MCP 内部资源索引清理",
+        "operationId": "mcpDeleteResourceIndexes",
+        "tags": ["MCP"],
+        "description": "由 MCP resources_delete 内部调用。HTTP 客户端应通过 /api/v1/mcp 调用工具。资源、源文件、字幕文件与观看历史在个人模式下保留。",
+        "x-internal": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "resource_id": {"type": "string", "format": "uuid"},
+                  "resource_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {"type": "string", "format": "uuid"}
+                  }
+                },
+                "oneOf": [{"required": ["resource_id"]}, {"required": ["resource_ids"]}]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "逐项返回隐藏或删除结果。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/ApiResponse"},
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "required": ["mode", "total", "deleted", "hidden", "failed", "results"],
+                          "properties": {
+                            "mode": {"type": "string", "enum": ["personal", "global"]},
+                            "total": {"type": "integer"},
+                            "deleted": {"type": "integer"},
+                            "hidden": {"type": "integer"},
+                            "failed": {"type": "integer"},
+                            "results": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": ["index", "resource_id", "success", "status"],
+                                "properties": {
+                                  "index": {"type": "integer", "minimum": 0},
+                                  "resource_id": {"type": "string", "format": "uuid", "nullable": true},
+                                  "success": {"type": "boolean"},
+                                  "status": {
+                                    "type": "string",
+                                    "enum": ["hidden", "deleted", "not_found", "duplicate", "invalid_id", "database_error"]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "required": ["data"]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"description": "参数错误。"},
+          "403": {"description": "需要具备对应权限的 MCP 内部调用。"}
+        }
+      }
+    },
     "/api/v1/resources/{id}/metadata": {
       "patch": {
         "summary": "✅ [验证通过] 修改单个资源元数据",
@@ -3827,7 +3964,7 @@
     "/api/v1/resources/{id}/subtitles/online/search": {
       "get": {
         "summary": "搜索在线字幕候选",
-        "description": "基于当前资源搜索在线字幕。当前支持 SubHD 与 SrtKu，默认只请求 SubHD；SrtKu 作为显式备用源，前端需要时传 providers=srtku 或 providers=subhd,srtku。OpenSubtitles 因中文覆盖和下载限额问题被忽略。电视剧资源会优先按当前季集号排序，避免宽关键词命中其他季/集。候选排序会优先展示网页播放器可用的文本字幕格式 srt/ass/ssa/vtt，再展示未知格式，最后展示 sub/sup 位图字幕。SrtKu 会受独立超时控制，超时会在响应的 providers.errors 中标记为 timeout。PC/外部播放器拿不到 Cookie 时可携带 playback ticket。",
+        "description": "基于当前资源搜索在线字幕，默认并行请求 SubHD 和 SrtKu。显式传入 providers 时只搜索选定的来源，OpenSubtitles 会被忽略。SubHD 和 SrtKu 默认分别有 8 秒和 12 秒的总搜索预算，包含所有关键词。后端总预算为 16 秒，其中来源工作最多 15 秒，预留 1 秒合并候选和生成响应。来源超时或访问失败时，providers.errors 会记录 timeout 或 error，并保留已取得的候选。电视剧资源优先按当前季集号排序。候选优先展示网页播放器可用的文本字幕格式 srt/ass/ssa/vtt，再展示未知格式和 sub/sup 位图字幕。PC/外部播放器拿不到 Cookie 时可携带 playback ticket。",
         "operationId": "searchResourceOnlineSubtitles",
         "x-lifecycle-status": "beta",
         "tags": [
@@ -3885,10 +4022,11 @@
             "name": "providers",
             "in": "query",
             "required": false,
-            "description": "逗号分隔的字幕源。默认 subhd；支持显式传 subhd,srtku 或 srtku。srtku 是显式备用源，后端会实际请求并在独立超时后通过 providers.errors 暴露 timeout。opensubtitles 会被记录为 ignored，不会实际请求。",
+            "description": "逗号分隔的字幕源，省略时使用 subhd,srtku。显式指定时只搜索选定的支持来源。opensubtitles 会被记录为 ignored，不发起请求。",
             "schema": {
               "type": "string",
-              "example": "subhd,srtku"
+              "default": "subhd,srtku",
+              "example": "subhd"
             }
           },
           {
@@ -5341,6 +5479,54 @@
         }
       }
     },
+    "/api/v1/storage/offline-download": {
+      "post": {
+        "summary": "磁力链接网盘离线下载并解析直链（仅后端）",
+        "description": "必须使用真实账号登录Cookie；共享API token及播放票据不能代替登录。普通用户和管理员都只能使用 owner_user_id 等于当前账号的存储源，未归属/他人/不存在的源统一404。user_id、request_id由服务器确定，不能由请求体指定；任务归属落库，凭证/签名直链不落库。每次上游请求前及返回直链前检查账号启用状态、session_version和挂载归属。复用已有凭证，仅允许原生115 Cloud、115 Open、GuangYaPan；夸克TV/百度OAuth等不支持的驱动拒绝。保存到 path/CyberStreamOffline/<当前账号ID>/<随机ID>，提交、轮询、直链解析共享最多60秒，超时504且status=failed。云端可能继续，may_continue=true时不能盲目重试。每进程同时只允许1个请求，不触发扫描/刮削。115 Cookie驱动可能返回本人网盘必要下载Cookie，禁止缓存/记录/分享。",
+        "operationId": "createMagnetOfflineDownload",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": ["Storage"],
+        "security": [{"cookieAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "离线成功且已取得HTTP(S)直链；Cache-Control: no-store", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}},
+          "400": {"description": "磁力/路径/参数不合法或驱动不支持", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}},
+          "401": {"description": "未登录、会话失效或账号停用；共享token不能代替账号登录"},
+          "403": {"description": "账号权限不足"},
+          "404": {"description": "挂载不属于当前账号、未归属或不存在；不透露他人挂载是否存在"},
+          "409": {"description": "凭证/挂载/原生工具未就绪，或结果超过部署限制（最多200文件/100目录）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}},
+          "429": {"description": "已有离线解析请求正在执行", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}},
+          "502": {"description": "上游不可达、凭证失效、任务失败或无法安全取得直链", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}},
+          "500": {"description": "请求处理或任务状态记录失败"},
+          "503": {"description": "部署未启用账号登录，接口不可用；仅开启共享token也不可用"},
+          "504": {"description": "达到一分钟预算，作为失败返回；保留task_id/path，云端任务可能继续", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MagnetOfflineResponse"}}}}
+        }
+      }
+    },
+    "/api/v1/storage/sources/{id}/offline-owner": {
+      "put": {
+        "summary": "管理员绑定挂载的离线下载账号归属",
+        "operationId": "setStorageOfflineOwner",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": ["Storage"],
+        "security": [{"cookieAuth": []}],
+        "description": "必须是管理员账号登录Cookie，API token不接受。显式绑定/转移整个挂载的离线凭证归属；运行中的任务禁止转移。新建挂载默认归属创建它的登录账号，历史未归属挂载不会被首个调用者抢占。操作写入审计日志。离线提交接口不会因管理员身份绕过此归属。",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["user_id"], "additionalProperties": false, "properties": {"user_id": {"type": "integer", "minimum": 1}}}}}},
+        "responses": {
+          "200": {"description": "绑定成功，data含source_id和owner_user_id"},
+          "400": {"description": "请求体不合法"},
+          "401": {"description": "缺少有效账号登录会话"},
+          "403": {"description": "不是管理员"},
+          "404": {"description": "挂载或目标账号不存在"},
+          "409": {"description": "挂载有运行中任务或目标账号停用"},
+          "503": {"description": "账号登录功能未启用"}
+        }
+      }
+    },
     "/api/v1/storage/sources": {
       "get": {
         "summary": "✅ [验证通过] 获取存储源列表",
@@ -6656,6 +6842,985 @@
         }
       }
     },
+    "/api/v1/mcp": {
+      "get": {
+        "summary": "检查 MCP GET 传输支持",
+        "operationId": "mcpTransportGet",
+        "tags": [
+          "MCP"
+        ],
+        "description": "执行凭据、来源、会话和协议版本校验。通过校验后返回 HTTP 405，服务端通过 POST 提供 JSON 响应。",
+        "security": [
+          {
+            "mcpBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Mcp-Session-Id",
+            "required": false,
+            "description": "初始化返回的会话 ID。会话须与当前 Bearer 凭据对应。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "MCP-Protocol-Version",
+            "description": "若提供，必须是服务端支持的版本。使用已有会话时还必须与该会话协商的版本一致。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "2025-11-25",
+                "2025-06-18",
+                "2025-03-26"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "400": {
+            "description": "协议版本无效或与当前会话不一致。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/McpTransportUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/McpTransportForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/McpTransportSessionNotFound"
+          },
+          "405": {
+            "description": "此传输不提供 GET 事件流。",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string",
+                  "example": "POST, DELETE, OPTIONS"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "发送 MCP JSON-RPC 消息",
+        "operationId": "mcpTransportPost",
+        "tags": [
+          "MCP"
+        ],
+        "description": "每次请求使用 MCP Bearer 凭据。先发送 initialize 获取 Mcp-Session-Id，后续请求携带此会话 ID。如果发送 Accept，须允许 application/json。支持单条 JSON-RPC 2.0 消息。",
+        "security": [
+          {
+            "mcpBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Mcp-Session-Id",
+            "required": false,
+            "description": "初始化返回的会话 ID。会话须与当前 Bearer 凭据对应。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "MCP-Protocol-Version",
+            "description": "若提供，必须是服务端支持的版本。使用已有会话时还必须与该会话协商的版本一致。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "2025-11-25",
+                "2025-06-18",
+                "2025-03-26"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpJsonRpcMessage"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 结果或方法级错误。初始化成功时同时返回会话 ID。",
+            "headers": {
+              "Mcp-Session-Id": {
+                "description": "由初始化响应返回的新会话 ID。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/McpJsonRpcResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/McpJsonRpcError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已接受通知或客户端响应，响应体为空。"
+          },
+          "400": {
+            "description": "协议版本、会话要求、JSON 解析或 JSON-RPC 消息校验失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/McpTransportUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/McpTransportForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/McpTransportSessionNotFound"
+          },
+          "406": {
+            "description": "Accept 未允许 application/json。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求体超过配置的大小上限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "请求的 Content-Type 不是支持的 JSON 类型。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "关闭 MCP 会话",
+        "operationId": "mcpTransportDelete",
+        "tags": [
+          "MCP"
+        ],
+        "description": "删除由当前 Bearer 凭据建立的会话。",
+        "security": [
+          {
+            "mcpBearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Mcp-Session-Id",
+            "required": true,
+            "description": "初始化返回的会话 ID。会话须与当前 Bearer 凭据对应。",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "MCP-Protocol-Version",
+            "description": "若提供，必须是服务端支持的版本。使用已有会话时还必须与该会话协商的版本一致。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "2025-11-25",
+                "2025-06-18",
+                "2025-03-26"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "会话已关闭，响应体为空。"
+          },
+          "400": {
+            "description": "缺少会话 ID，或协议版本无效。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/McpTransportUnauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/McpTransportForbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/McpTransportSessionNotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/me": {
+      "get": {
+        "summary": "读取个人 MCP 配置",
+        "operationId": "mcpGetPersonalSettings",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要个人会话 Cookie。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpPersonalSettings"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "更新个人 MCP 开关",
+        "operationId": "mcpUpdatePersonalSettings",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要个人会话 Cookie。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。 启用个人 MCP 需要服务已开启，且允许用户自助管理。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpPersonalSettings"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求体须仅包含 enabled 布尔值。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝、服务未开启或个人自助管理未开启。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/me/token": {
+      "post": {
+        "summary": "签发或轮换个人 MCP 令牌",
+        "operationId": "mcpIssuePersonalToken",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要个人会话 Cookie。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。传入 scopes 时同时开启个人 MCP、保存权限并签发令牌。轮换会使旧令牌及其会话失效。账号模式下本人可通过专用复制接口再次取回。选择私密收藏时须先解锁保险库。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allow_vault": {
+                    "type": "boolean",
+                    "description": "兼容旧请求。与 scopes 同传时须和 private_favorites 的选择一致。"
+                  },
+                  "scopes": {
+                    "$ref": "#/components/schemas/McpScopeList"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "已签发令牌。响应体的 code 为 201。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpIssuedToken"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "权限项未知或重复，字段类型错误，或 allow_vault 与 private_favorites 的选择不一致。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝、服务或自助管理未开启、申请的权限不可用，或保险库访问校验失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "未传 scopes 的旧格式请求须先启用个人 MCP。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "请求授予保险库访问时，保险库因 PIN 变更次数过多而锁定。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "503": {"description": "???????????????????"}
+        }
+      },
+      "delete": {
+        "summary": "撤销个人 MCP 令牌",
+        "operationId": "mcpRevokePersonalToken",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要个人会话 Cookie。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。 撤销当前令牌并返回个人 MCP 状态。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpPersonalSettings"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/me/token/copy": {
+      "post": {
+        "summary": "复制本人的当前 MCP 密钥及配置",
+        "operationId": "mcpCopyPersonalToken",
+        "tags": ["MCP"],
+        "description": "仅接受本人账号会话 Cookie、服务端信任的浏览器 Origin 和显式复制请求头。请求不接受查询参数。复制保留密钥、权限、启用状态和现有 MCP 会话。响应禁止缓存。",
+        "security": [{"cookieAuth": []}],
+        "parameters": [
+          {
+            "name": "X-Cyber-MCP-Copy",
+            "in": "header",
+            "required": true,
+            "schema": {"type": "string", "enum": ["1"]}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"type": "object", "additionalProperties": false}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "本人当前的原密钥和完整客户端配置。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/ApiResponse"},
+                    {
+                      "type": "object",
+                      "properties": {"data": {"$ref": "#/components/schemas/McpTokenCopy"}},
+                      "required": ["data"]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"description": "请求体不是空 JSON 对象，或包含查询参数。"},
+          "401": {"description": "需要本人账号登录会话。"},
+          "403": {"description": "站点策略或跨站请求校验拒绝复制。"},
+          "404": {"description": "当前账号没有已签发的密钥。"},
+          "409": {"description": "个人 MCP 已停用，或现有密钥不可恢复。不可恢复时须由用户主动重新生成。"}
+        }
+      }
+    },
+    "/api/v1/admin/mcp/config": {
+      "get": {
+        "summary": "读取 MCP 全局配置",
+        "operationId": "mcpGetGlobalSettings",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要管理员会话 Cookie 或启用的管理员 API 令牌。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpGlobalSettings"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝或当前用户缺少管理员权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "更新 MCP 全局配置",
+        "operationId": "mcpUpdateGlobalSettings",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要管理员会话 Cookie 或启用的管理员 API 令牌。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。 可单独调整服务开关或用户自助管理开关。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "allow_user_self_service": {
+                    "type": "boolean"
+                  }
+                },
+                "minProperties": 1,
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpGlobalSettings"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "须提供至少一个支持的布尔字段。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝或当前用户缺少管理员权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/mcp/users": {
+      "get": {
+        "summary": "列出账户 MCP 访问状态",
+        "operationId": "mcpListUserAccess",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要管理员会话 Cookie 或启用的管理员 API 令牌。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。 本地模式返回一条本地访问记录。令牌仅返回脱敏信息。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/components/schemas/McpUserAccess"
+                              }
+                            }
+                          },
+                          "required": [
+                            "items"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝或当前用户缺少管理员权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/admin/mcp/users/{user_id}/token": {
+      "delete": {
+        "summary": "撤销指定账户的 MCP 令牌",
+        "operationId": "mcpRevokeUserToken",
+        "tags": [
+          "MCP"
+        ],
+        "description": "账号模式需要管理员会话 Cookie 或启用的管理员 API 令牌。本地模式可使用启用的管理员 API 令牌，或在 API 鉴权关闭时从服务端回环地址直接访问。 此操作适用于账号模式。",
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "操作成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "$ref": "#/components/schemas/McpUserAccess"
+                        }
+                      },
+                      "required": [
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少有效身份凭据。个人 MCP Bearer 令牌仅用于传输接口。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "请求来源被拒绝或当前用户缺少管理员权限。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "找不到该账户，或当前未启用用户管理。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/admin/users": {
       "get": {
         "summary": "管理员列出用户",
@@ -7346,7 +8511,7 @@
                 "enable_proxy": {
                   "summary": "设置 token 和代理",
                   "value": {
-                    "token": "eyJhbGciOiJIUzI1NiJ9...",
+                    "token": "example-token",
                     "proxy_enabled": true,
                     "proxy_url": "http://127.0.0.1:17890"
                   }
@@ -9374,6 +10539,12 @@
   },
   "components": {
     "securitySchemes": {
+      "mcpBearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "Opaque MCP token",
+        "description": "仅用于 MCP 传输。接受已启用的个人 MCP Bearer 令牌，也接受在 API 鉴权开启时配置的管理员 API 令牌。"
+      },
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
@@ -9387,7 +10558,780 @@
         "description": "用户管理开启后由 /api/v1/auth/login 写入的 HttpOnly 会话 Cookie。公网 HTTPS 部署会使用 Secure Cookie；浏览器前端必须通过 credentials: include 发送。"
       }
     },
+    "responses": {
+      "McpTransportUnauthorized": {
+        "description": "缺少有效的 MCP Bearer 凭据。",
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string",
+              "example": "Bearer realm=\"CyberStream MCP\""
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/McpJsonRpcError"
+            }
+          }
+        }
+      },
+      "McpTransportForbidden": {
+        "description": "请求来源被拒绝或 MCP 服务已关闭。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/McpJsonRpcError"
+            }
+          }
+        }
+      },
+      "McpTransportSessionNotFound": {
+        "description": "给定会话不存在、已过期或与当前凭据不符。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/McpJsonRpcError"
+            }
+          }
+        }
+      }
+    },
     "schemas": {
+      "MissingEpisodesResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "msg",
+          "trace_id",
+          "data"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/MissingEpisodesReport"
+          }
+        }
+      },
+      "MissingEpisodesReport": {
+        "type": "object",
+        "required": [
+          "as_of_date",
+          "scope",
+          "refresh_mode",
+          "summary",
+          "items"
+        ],
+        "properties": {
+          "as_of_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "library",
+              "movie"
+            ]
+          },
+          "refresh_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "true",
+              "false"
+            ]
+          },
+          "summary": {
+            "type": "object",
+            "required": [
+              "scanned_count",
+              "returned_count",
+              "series_with_missing",
+              "missing_count",
+              "refresh_failed_count"
+            ],
+            "properties": {
+              "scanned_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "returned_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "series_with_missing": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "missing_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "refresh_failed_count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingEpisodesSeries"
+            }
+          }
+        }
+      },
+      "MissingEpisodesSeries": {
+        "type": "object",
+        "required": [
+          "movie_id",
+          "title",
+          "original_title",
+          "year",
+          "tmdb_id",
+          "is_ongoing",
+          "series_status",
+          "raw_series_status",
+          "has_missing",
+          "is_complete",
+          "missing_count",
+          "next_episode_to_air",
+          "metadata_refresh",
+          "seasons"
+        ],
+        "properties": {
+          "movie_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string",
+            "nullable": true
+          },
+          "original_title": {
+            "type": "string",
+            "nullable": true
+          },
+          "year": {
+            "type": "integer",
+            "nullable": true
+          },
+          "tmdb_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "is_ongoing": {
+            "type": "boolean"
+          },
+          "series_status": {
+            "type": "string",
+            "enum": [
+              "ongoing",
+              "ended",
+              "canceled",
+              "unknown"
+            ]
+          },
+          "raw_series_status": {
+            "type": "string",
+            "nullable": true
+          },
+          "has_missing": {
+            "type": "boolean"
+          },
+          "is_complete": {
+            "type": "boolean"
+          },
+          "missing_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_episode_to_air": {
+            "type": "object",
+            "required": [
+              "season_number",
+              "episode_number",
+              "air_date",
+              "name"
+            ],
+            "properties": {
+              "season_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "episode_number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "air_date": {
+                "type": "string",
+                "format": "date",
+                "nullable": true
+              },
+              "name": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "nullable": true
+          },
+          "metadata_refresh": {
+            "type": "object",
+            "required": [
+              "status",
+              "refreshed_at",
+              "warning"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "skipped",
+                  "cached",
+                  "refreshed",
+                  "failed"
+                ]
+              },
+              "refreshed_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true
+              },
+              "warning": {
+                "type": "string",
+                "nullable": true
+              }
+            }
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingEpisodesSeason"
+            }
+          }
+        }
+      },
+      "MissingEpisodesSeason": {
+        "type": "object",
+        "required": [
+          "season",
+          "air_date",
+          "total_episodes",
+          "aired_episodes",
+          "unaired_episodes",
+          "available_count",
+          "available_episode_numbers",
+          "missing_count",
+          "missing_episode_numbers",
+          "missing_episode_codes",
+          "has_missing",
+          "is_complete"
+        ],
+        "properties": {
+          "season": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "air_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "total_episodes": {
+            "type": "integer",
+            "minimum": 0,
+            "nullable": true
+          },
+          "aired_episodes": {
+            "type": "integer",
+            "minimum": 0,
+            "nullable": true,
+            "description": "Null when local metadata cannot establish an aired count."
+          },
+          "unaired_episodes": {
+            "type": "integer",
+            "minimum": 0,
+            "nullable": true
+          },
+          "available_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "available_episode_numbers": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "missing_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "missing_episode_numbers": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "missing_episode_codes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^S\\d{2,}E\\d{2,}$"
+            }
+          },
+          "has_missing": {
+            "type": "boolean"
+          },
+          "is_complete": {
+            "type": "boolean"
+          }
+        }
+      },
+      "McpJsonRpcMessage": {
+        "type": "object",
+        "properties": {
+          "jsonrpc": {
+            "type": "string",
+            "enum": [
+              "2.0"
+            ]
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          },
+          "result": {
+            "type": "object"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ]
+          }
+        },
+        "required": [
+          "jsonrpc"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "method"
+            ]
+          },
+          {
+            "required": [
+              "id",
+              "result"
+            ]
+          },
+          {
+            "required": [
+              "id",
+              "error"
+            ]
+          }
+        ]
+      },
+      "McpJsonRpcResult": {
+        "type": "object",
+        "properties": {
+          "jsonrpc": {
+            "type": "string",
+            "enum": [
+              "2.0"
+            ]
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "result": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "id",
+          "result"
+        ]
+      },
+      "McpJsonRpcError": {
+        "type": "object",
+        "properties": {
+          "jsonrpc": {
+            "type": "string",
+            "enum": [
+              "2.0"
+            ]
+          },
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "nullable": true
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ]
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "id",
+          "error"
+        ]
+      },
+      "McpScopeList": {
+        "type": "array",
+        "maxItems": 7,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "enum": [
+            "catalog_read",
+            "history_sync",
+            "subtitle_access",
+            "private_favorites",
+            "resource_cleanup",
+            "library_manage",
+            "user_manage"
+          ]
+        }
+      },
+      "McpPersonalSettings": {
+        "type": "object",
+        "properties": {
+          "token_copy_supported": {
+            "type": "boolean",
+            "description": "当前账号模式支持显式复制。"
+          },
+          "scope_version": {
+            "type": "integer",
+            "enum": [1]
+          },
+          "available_scopes": {
+            "$ref": "#/components/schemas/McpScopeList"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "prefix": {
+                "type": "string"
+              },
+              "masked": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "string",
+                "nullable": true,
+                "format": "date-time"
+              },
+              "last_used_at": {
+                "type": "string",
+                "nullable": true,
+                "format": "date-time"
+              },
+              "vault_access_granted": {
+                "type": "boolean"
+              },
+              "scopes": {
+                "$ref": "#/components/schemas/McpScopeList"
+              },
+              "legacy": {
+                "type": "boolean"
+              },
+              "can_copy": {
+                "type": "boolean",
+                "description": "当前个人密钥可尝试复制。"
+              }
+            },
+            "required": [
+              "prefix",
+              "masked",
+              "created_at",
+              "last_used_at",
+              "vault_access_granted",
+              "scopes",
+              "legacy",
+              "can_copy"
+            ]
+          },
+          "global_enabled": {
+            "type": "boolean"
+          },
+          "allow_user_self_service": {
+            "type": "boolean"
+          },
+          "effective_enabled": {
+            "type": "boolean"
+          },
+          "endpoint_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "account",
+              "local"
+            ]
+          }
+        },
+        "required": [
+          "scope_version",
+          "token_copy_supported",
+          "available_scopes",
+          "enabled",
+          "token",
+          "global_enabled",
+          "allow_user_self_service",
+          "effective_enabled",
+          "endpoint_url",
+          "mode"
+        ]
+      },
+      "McpIssuedToken": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/McpPersonalSettings"
+          },
+          {"$ref": "#/components/schemas/McpTokenCopy"}
+        ]
+      },
+      "McpTokenCopy": {
+        "type": "object",
+        "properties": {
+        "bearer_token": {
+          "type": "string",
+          "description": "仅在签发或轮换成功时返回的完整令牌。",
+          "example": "<MCP_TOKEN>"
+        },
+        "client_config": {
+          "type": "object",
+          "properties": {
+            "mcpServers": {
+              "type": "object",
+              "properties": {
+                "cyberstream": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "http"
+                      ]
+                    },
+                    "url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "headers": {
+                      "type": "object",
+                      "properties": {
+                        "Authorization": {
+                          "type": "string",
+                          "example": "Bearer <MCP_TOKEN>"
+                        }
+                      },
+                      "required": [
+                        "Authorization"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "url",
+                    "headers"
+                  ]
+                }
+              },
+              "required": [
+                "cyberstream"
+              ]
+            }
+          },
+          "required": [
+            "mcpServers"
+          ]
+        }
+      },
+      "required": [
+        "bearer_token",
+        "client_config"
+      ]
+      },
+      "McpGlobalSettings": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "allow_user_self_service": {
+            "type": "boolean"
+          },
+          "endpoint_url": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "enabled",
+          "allow_user_self_service",
+          "endpoint_url"
+        ]
+      },
+      "McpUserAccess": {
+        "type": "object",
+        "properties": {
+          "user_id": {
+            "type": "integer",
+            "nullable": true,
+            "format": "int64"
+          },
+          "username": {
+            "type": "string",
+            "nullable": true
+          },
+          "display_name": {
+            "type": "string",
+            "nullable": true
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "user"
+            ]
+          },
+          "account_enabled": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "account",
+              "local"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "prefix": {
+                "type": "string"
+              },
+              "masked": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "string",
+                "nullable": true,
+                "format": "date-time"
+              },
+              "last_used_at": {
+                "type": "string",
+                "nullable": true,
+                "format": "date-time"
+              },
+              "vault_access_granted": {
+                "type": "boolean"
+              },
+              "scopes": {
+                "$ref": "#/components/schemas/McpScopeList"
+              },
+              "legacy": {
+                "type": "boolean"
+              },
+              "can_copy": {
+                "type": "boolean",
+                "enum": [false]
+              }
+            },
+            "required": [
+              "prefix",
+              "masked",
+              "created_at",
+              "last_used_at",
+              "vault_access_granted",
+              "scopes",
+              "legacy",
+              "can_copy"
+            ]
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "role",
+          "account_enabled",
+          "mode",
+          "enabled",
+          "token"
+        ]
+      },
       "ApiResponse": {
         "type": "object",
         "properties": {
@@ -10570,7 +12514,8 @@
               "type": "string"
             },
             "example": [
-              "subhd"
+              "subhd",
+              "srtku"
             ]
           },
           "used": {
@@ -10645,7 +12590,7 @@
           },
           "errors": {
             "type": "array",
-            "description": "来源请求异常。无结果不是 error，会表现为 items 为空；超时会在 reason 中标记 timeout。",
+            "description": "来源请求异常，超时用 timeout，其他访问失败用 error。已取得的候选仍会返回，正常搜索无匹配时不会产生此记录。",
             "items": {
               "type": "object",
               "properties": {
@@ -11366,6 +13311,12 @@
         "type": "object",
         "description": "存储源配置实体",
         "properties": {
+          "owner_user_id": {
+            "type": "integer",
+            "nullable": true,
+            "readOnly": true,
+            "description": "网盘离线操作所属账号；登录账号新建的源自动绑定。历史NULL源不可执行离线任务，管理员需显式分配归属。"
+          },
           "id": {
             "type": "integer",
             "example": 1
@@ -16002,6 +17953,56 @@
             }
           }
         ]
+      },
+      "MagnetOfflineRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_id", "magnet"],
+        "properties": {
+          "source_id": {"type": "integer", "minimum": 1, "description": "已有存储源ID；复用其凭证和云盘挂载"},
+          "magnet": {"type": "string", "maxLength": 8192, "description": "包含40位hex或32位base32 BTIH的magnet链接"},
+          "path": {"type": "string", "maxLength": 1024, "default": "", "description": "相对源根目录；禁止绝对路径、反斜线及父目录跳转"}
+        }
+      },
+      "MagnetOfflineFile": {
+        "type": "object",
+        "required": ["name", "path", "size", "url", "headers"],
+        "properties": {
+          "name": {"type": "string"},
+          "path": {"type": "string", "description": "相对存储源根目录的文件路径"},
+          "size": {"type": "integer", "format": "int64"},
+          "url": {"type": "string", "format": "uri", "description": "网盘临时直链，不是AList/OpenList代理地址"},
+          "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "下载必须沿用。User-Agent/Referer/Origin；仅115 Cloud Cookie驱动可含本账号网盘必需的敏感下载Cookie，仅所属登录账号可取得，不可记录/缓存/分享。绝不返回AList token或Authorization。"}
+        }
+      },
+      "MagnetOfflineData": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {"type": "string", "enum": ["completed", "failed"]},
+          "user_id": {"type": "integer", "description": "服务器从登录账号取得，不接受客户端指定"},
+          "request_id": {"type": "string", "format": "uuid", "description": "服务器生成的账号绑定任务记录ID"},
+          "source_id": {"type": "integer"},
+          "provider": {"type": "string", "enum": ["115cloud", "guangyapan"]},
+          "task_id": {"type": "string", "nullable": true},
+          "path": {"type": "string", "description": "本次离线任务独立目录，相对源根目录"},
+          "submission_state": {"type": "string", "enum": ["not_submitted", "unknown", "submitted"]},
+          "url": {"type": "string", "format": "uri", "description": "成功时最大文件直链，还需沿用headers"},
+          "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "最大文件必要下载头，与files[0].headers相同；115 Cloud可含本账号网盘的敏感Cookie，只向登录所属账号返回且no-store"},
+          "files": {"type": "array", "maxItems": 200, "items": {"$ref": "#/components/schemas/MagnetOfflineFile"}},
+          "reason": {"type": "string", "description": "例如 unsupported_provider、timeout、task_failed、credentials_rejected、tool_unavailable、busy"},
+          "may_continue": {"type": "boolean", "description": "失败时任务是否可能已提交并继续在云端执行；不会取消/删除"}
+        }
+      },
+      "MagnetOfflineResponse": {
+        "type": "object",
+        "required": ["code", "msg", "trace_id", "data"],
+        "properties": {
+          "code": {"type": "integer", "description": "200成功；离线失败为HTTP状态码*100+70"},
+          "msg": {"type": "string"},
+          "trace_id": {"type": "string"},
+          "data": {"$ref": "#/components/schemas/MagnetOfflineData"}
+        }
       },
       "StorageSourceScanRequest": {
         "type": "object",
@@ -21317,7 +23318,7 @@
             "type": "string",
             "description": "New TMDB bearer token. Send an empty string to clear the token; omitted means unchanged. Whitespace and control characters are rejected.",
             "maxLength": 4096,
-            "example": "eyJhbGciOiJIUzI1NiJ9..."
+            "example": "example-token"
           },
           "proxy_enabled": {
             "type": "boolean",

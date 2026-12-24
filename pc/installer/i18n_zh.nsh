@@ -17,4 +17,4 @@ LangString UNINST_DATA_WIPED ${LANG_SIMPCHINESE} "用户数据已清空。"
 LangString UNINST_KILL_RUNNING ${LANG_SIMPCHINESE} "正在结束 CyberStream 相关进程..."
 
 LangString ERR_NEEDS_X64 ${LANG_SIMPCHINESE} "${APP_NAME} 仅支持 64 位 Windows。当前系统看起来是 32 位，安装中止。"
-LangString EXISTING_INSTALL_PROMPT ${LANG_SIMPCHINESE} "检测到 ${APP_NAME} 已安装。是否先静默卸载旧版本再装新版？$\r$\n$\r$\n旧版本的用户数据（数据库 / 配置）不会被清除。"
+LangString FILES_IN_USE_PROMPT ${LANG_SIMPCHINESE} "无法更新 $1，${APP_NAME} 可能正在运行。$\r$\n$\r$\n请先关闭安装目录中的 ${APP_NAME}，再点「重试」。如果窗口已关闭仍出现此提示，请在任务管理器中结束 ${APP_EXE}。$\r$\n$\r$\n$INSTDIR"

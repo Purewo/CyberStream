@@ -149,6 +149,16 @@ def require_vault_unlocked():
     return secret
 
 
+def restore_mcp_vault_access(pin_version):
+    """Restore a browser-approved grant in the isolated MCP tool request."""
+    context = _current_vault_context()
+    if context is None or pin_version is None:
+        return
+    secret = _secret_for_scope(context[0])
+    if secret and secret.pin_changed_at == pin_version and not _is_locked(secret, datetime.utcnow()):
+        _mark_unlocked(secret)
+
+
 def verify_vault_pin(payload, audit_action="vault.pin.verify"):
     scope_key, actor = _require_vault_context()
     now = datetime.utcnow()

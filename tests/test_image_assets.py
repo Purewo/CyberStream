@@ -15,7 +15,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.app import create_app
 from backend.app.extensions import db
-from backend.app.models import Movie
+from backend.app.models import Movie, MovieSeasonMetadata
+from backend.app.security import _normal_user_can_access_route
 
 
 JPEG_BYTES = b"\xff\xd8\xff\xe0poster-data\xff\xd9"
@@ -171,7 +172,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertTrue(detail["poster_source_info"]["locked"])
         self.assertIn("metadata_field_locked", detail["poster_source_info"]["evidence"])
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_fetches_and_reuses_cached_poster(self, mock_get):
         movie = self._movie()
         mock_get.return_value = FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
@@ -189,7 +190,90 @@ class MovieImageAssetTests(unittest.TestCase):
         first.close()
         second.close()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get", autospec=True)
+    def test_season_poster_endpoint_is_public_and_caches_each_season_independently(self, mock_get):
+        movie = self._movie()
+        season_1_url = "https://image.tmdb.org/t/p/w500/season-1.jpg"
+        season_2_url = "https://image.tmdb.org/t/p/w500/season-2.jpg"
+        db.session.add_all([
+            MovieSeasonMetadata(movie_id=movie.id, season=1, poster=season_1_url),
+            MovieSeasonMetadata(movie_id=movie.id, season=2, poster=season_2_url),
+        ])
+        db.session.commit()
+        proxies = {"https": "http://proxy.example.test:8080"}
+        self.app.config.update(
+            AUTH_ENABLED=True, API_TOKEN="test-token", USER_MANAGEMENT_ENABLED=False,
+            AUTH_EXEMPT_MEDIA_GET=True, TMDB_PROXIES=proxies, IMAGE_ASSET_CACHE_MAX_AGE_SECONDS=123,
+        )
+        series_path = f"/api/v1/movies/{movie.id}/images/poster"
+        season_1_path = f"/api/v1/movies/{movie.id}/seasons/1/images/poster"
+        season_2_path = f"/api/v1/movies/{movie.id}/seasons/2/images/poster"
+        series_bytes = b"\xff\xd8\xffseries-poster\xff\xd9"
+        mock_get.side_effect = [
+            FakeImageResponse(JPEG_BYTES),
+            FakeImageResponse(ALT_JPEG_BYTES),
+            FakeImageResponse(series_bytes),
+            FakeImageResponse(ALT_JPEG_BYTES),
+            requests.ConnectionError("unavailable"),
+        ]
+
+        self.assertEqual(401, self.client.get("/api/v1/movies").status_code)
+        with self.app.test_request_context(season_1_path, method="GET"):
+            self.assertTrue(_normal_user_can_access_route())
+
+        with self.client.get(season_1_path) as response:
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(JPEG_BYTES, response.data)
+            self.assertEqual("image/jpeg", response.mimetype)
+            self.assertEqual("miss", response.headers["X-Cyber-Image-Cache"])
+            self.assertEqual("public, max-age=123", response.headers["Cache-Control"])
+            etag = response.headers["ETag"]
+        for path, body in [(season_2_path, ALT_JPEG_BYTES), (series_path, series_bytes)]:
+            with self.client.get(path) as response:
+                self.assertEqual(body, response.data)
+                self.assertEqual("miss", response.headers["X-Cyber-Image-Cache"])
+        with self.client.get(season_1_path, headers={"If-None-Match": etag}) as response:
+            self.assertEqual(304, response.status_code)
+            self.assertEqual("hit", response.headers["X-Cyber-Image-Cache"])
+        with self.client.get(f"{season_1_path}?refresh=1") as response:
+            self.assertEqual(ALT_JPEG_BYTES, response.data)
+            self.assertEqual("refresh", response.headers["X-Cyber-Image-Cache"])
+        with self.client.get(f"{season_2_path}?refresh=1") as response:
+            self.assertEqual(ALT_JPEG_BYTES, response.data)
+            self.assertEqual("stale", response.headers["X-Cyber-Image-Cache"])
+
+        self.assertEqual(
+            [season_1_url, season_2_url, movie.cover, season_1_url, season_2_url],
+            [call.args[1] for call in mock_get.call_args_list],
+        )
+        for call in mock_get.call_args_list:
+            self.assertFalse(call.args[0].trust_env)
+            self.assertEqual(proxies, call.kwargs["proxies"])
+
+    @patch("backend.app.services.image_assets.requests.Session.get")
+    def test_season_poster_endpoint_redirects_after_validation_failure_without_cache(self, mock_get):
+        movie = self._movie()
+        season_url = "https://image.tmdb.org/t/p/w500/season-2.jpg"
+        db.session.add(MovieSeasonMetadata(movie_id=movie.id, season=2, poster=season_url))
+        db.session.commit()
+        base = f"/api/v1/movies/{movie.id}/seasons"
+        self.app.config["IMAGE_ASSET_MAX_BYTES"] = len(JPEG_BYTES)
+        mock_get.side_effect = [
+            FakeImageResponse(b"not an image"),
+            FakeImageResponse(ALT_JPEG_BYTES),
+        ]
+
+        self.assertEqual(404, self.client.get(f"{base}/1/images/poster").status_code)
+        for error_code in ["50283", "50281"]:
+            response = self.client.get(f"{base}/2/images/poster")
+            self.assertEqual(302, response.status_code)
+            self.assertEqual(season_url, response.headers["Location"])
+            self.assertEqual("private, max-age=60", response.headers["Cache-Control"])
+            self.assertEqual("fallback_original", response.headers["X-Cyber-Image-Cache"])
+            self.assertEqual(error_code, response.headers["X-Cyber-Image-Error-Code"])
+        self.assertEqual(2, mock_get.call_count)
+
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_follows_valid_relative_redirect(self, mock_get):
         movie = self._movie()
         redirect_response = FakeImageResponse(
@@ -215,7 +299,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertFalse(mock_get.call_args_list[1].kwargs["allow_redirects"])
         response.close()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_blocks_redirect_to_private_host(self, mock_get):
         movie = self._movie()
         redirect_response = FakeImageResponse(
@@ -231,7 +315,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertTrue(redirect_response.closed)
         self.assertEqual(1, mock_get.call_count)
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_blocks_private_source_before_request(self, mock_get):
         movie = self._movie(cover="http://127.0.0.1/internal/poster.jpg")
 
@@ -241,7 +325,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(40081, response.get_json()["code"])
         mock_get.assert_not_called()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_blocks_localhost_with_trailing_dot(self, mock_get):
         movie = self._movie(cover="http://localhost./internal/poster.jpg")
 
@@ -251,7 +335,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(40081, response.get_json()["code"])
         mock_get.assert_not_called()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_blocks_legacy_ipv4_loopback_source(self, mock_get):
         movie = self._movie(cover="http://2130706433/internal/poster.jpg")
 
@@ -261,7 +345,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(40081, response.get_json()["code"])
         mock_get.assert_not_called()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_preload_reports_blocked_private_redirect(self, mock_get):
         movie = self._movie()
         mock_get.return_value = FakeImageResponse(
@@ -281,7 +365,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(40081, item["error"]["code"])
         self.assertEqual(1, mock_get.call_count)
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_preload_enforces_redirect_limit(self, mock_get):
         movie = self._movie()
         self.app.config["IMAGE_ASSET_MAX_REDIRECTS"] = 1
@@ -303,7 +387,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(2, mock_get.call_count)
         self.assertTrue(all(item.closed for item in responses))
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_status_reports_cache_state(self, mock_get):
         movie = self._movie(background_cover="")
         mock_get.return_value = FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
@@ -330,7 +414,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual("tmdb", after_items[0]["cache"]["source_info"]["provider"])
         fetched.close()
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_preload_fetches_available_images_and_skips_missing_sources(self, mock_get):
         movie = self._movie(background_cover="")
         mock_get.return_value = FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
@@ -354,7 +438,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual("missing_source", items[(movie.id, "backdrop")]["reason"])
         self.assertEqual(1, mock_get.call_count)
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_preload_accepts_string_false_refresh(self, mock_get):
         movie = self._movie()
         mock_get.return_value = FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
@@ -399,7 +483,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual(40082, payload["code"])
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_refresh_plans_cdn_purge_and_preloads(self, mock_get):
         movie = self._movie()
         self.app.config["IMAGE_ASSET_PUBLIC_BASE_URL"] = "https://cdn.example.test"
@@ -430,9 +514,12 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual("cached", item["after"]["cache_state"])
         self.assertEqual(1, mock_get.call_count)
 
+    @patch("backend.app.services.image_assets.requests.Session.get")
     @patch("backend.app.services.cdn_assets.requests.get")
     @patch("backend.app.services.cdn_assets.requests.request")
-    def test_movie_image_refresh_uploads_to_supercdn_china_all_bucket(self, mock_cdn_request, mock_get):
+    def test_movie_image_refresh_uploads_to_supercdn_china_all_bucket(
+        self, mock_cdn_request, mock_bucket_get, mock_image_get,
+    ):
         movie = self._movie()
         self.app.config.update({
             "CDN_PROVIDER": "supercdn",
@@ -441,18 +528,32 @@ class MovieImageAssetTests(unittest.TestCase):
             "SUPERCDN_TOKEN": "root-token",
             "SUPERCDN_BUCKET": "cyberstream-cn-assets",
             "SUPERCDN_ROUTE_PROFILE": "china_all",
+            "SUPERCDN_AUTO_CREATE_BUCKET": True,
+            "SUPERCDN_AUTO_UPLOAD_IMAGES": True,
+            "SUPERCDN_SERVE_ASSET_URLS": True,
+            "SUPERCDN_WARMUP_AFTER_UPLOAD": False,
+            "TMDB_PROXIES": None,
         })
 
-        def get_request(url, **_kwargs):
-            if str(url).startswith("https://image.tmdb.org/"):
-                return FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
-            if str(url).endswith("/api/v1/asset-buckets/cyberstream-cn-assets"):
-                return FakeCDNResponse(status_code=404, text="not found")
-            raise AssertionError(url)
+        proxy = "http://127.0.0.1:17890"
+        self.app.config["SUPERCDN_PROXY_URL"] = proxy
+        expected_proxies = {"http": proxy, "https": proxy}
 
-        mock_get.side_effect = get_request
+        def image_get(url, **kwargs):
+            self.assertEqual(movie.cover, url)
+            self.assertIsNone(kwargs["proxies"])
+            return FakeImageResponse()
+
+        def bucket_get(url, **kwargs):
+            self.assertEqual("https://qwk.ccwu.cc/api/v1/asset-buckets/cyberstream-cn-assets", url)
+            self.assertEqual(expected_proxies, kwargs["proxies"])
+            return FakeCDNResponse(status_code=404, text="not found")
+
+        mock_image_get.side_effect = image_get
+        mock_bucket_get.side_effect = bucket_get
 
         def cdn_request(method, url, **kwargs):
+            self.assertEqual(kwargs["proxies"], expected_proxies)
             if url.endswith("/api/v1/asset-buckets"):
                 self.assertEqual("china_all", kwargs["json"]["route_profile"])
                 self.assertEqual("cyberstream-cn-assets", kwargs["json"]["slug"])
@@ -501,9 +602,11 @@ class MovieImageAssetTests(unittest.TestCase):
             item["after"]["fallback_urls"],
         )
         self.assertEqual({"cached": 1}, response.get_json()["data"]["summary"]["cdn_status_counts"])
-        self.assertEqual(2, mock_get.call_count)
+        self.assertEqual(1, mock_image_get.call_count)
+        self.assertEqual(1, mock_bucket_get.call_count)
+        self.assertEqual(2, mock_cdn_request.call_count)
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_refresh_can_clear_local_cache_before_preload(self, mock_get):
         movie = self._movie()
         mock_get.side_effect = [
@@ -565,7 +668,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual(40082, payload["code"])
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_cache_delete_clears_local_cache(self, mock_get):
         movie = self._movie()
         mock_get.side_effect = [
@@ -624,7 +727,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual(40082, payload["code"])
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_serves_stale_cache_when_refresh_fails(self, mock_get):
         movie = self._movie()
         mock_get.return_value = FakeImageResponse(body=JPEG_BYTES, content_type="image/jpeg")
@@ -650,7 +753,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual(404, response.status_code)
         self.assertEqual(40480, payload["code"])
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_redirects_to_original_when_local_fetch_fails(self, mock_get):
         movie = self._movie()
         mock_get.side_effect = requests.RequestException("network down")
@@ -663,7 +766,7 @@ class MovieImageAssetTests(unittest.TestCase):
         self.assertEqual("original", response.headers.get("X-Cyber-Image-Fallback"))
         self.assertEqual("50282", response.headers.get("X-Cyber-Image-Error-Code"))
 
-    @patch("backend.app.services.image_assets.requests.get")
+    @patch("backend.app.services.image_assets.requests.Session.get")
     def test_movie_image_endpoint_redirects_to_original_when_source_returns_non_image_body(self, mock_get):
         movie = self._movie()
         mock_get.return_value = FakeImageResponse(body=b"<html>not an image</html>", content_type="image/jpeg")

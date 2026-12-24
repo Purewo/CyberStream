@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from flask import Blueprint, current_app, redirect, request, send_file
 from sqlalchemy.exc import IntegrityError
@@ -44,8 +44,12 @@ from backend.app.services.image_assets import (
     preload_movie_image_asset,
     refresh_movie_image_asset_for_cdn,
     resolve_movie_image_asset,
+    resolve_season_poster_asset,
+    season_poster_asset_urls,
+    season_poster_original_url,
 )
 from backend.app.services.jobs import job_manager
+from backend.app.services.missing_episodes import REFRESH_MODES, scan_missing_episodes
 from backend.app.services.episode_diagnostics import (
     EPISODE_DIAGNOSTIC_ISSUES,
     build_episode_diagnostics_summary,
@@ -69,7 +73,7 @@ from backend.app.services.resource_governance import (
     normalize_resource_governance_live_check_payload,
     normalize_resource_governance_restore_payload,
 )
-from backend.app.services.user_access import clear_user_access_cache
+from backend.app.services.user_access import can_current_user_access_movie_id, clear_user_access_cache
 from backend.app.services.tmdb import scraper
 from backend.app.storage.source_registry import get_source_capabilities
 from backend.app.utils.genres import normalize_genres
@@ -1076,6 +1080,18 @@ def _normalize_positive_int_field(field, value, allow_none=True):
     return value
 
 
+def _normalize_episode(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value.strip()):
+        value = int(value)
+    if type(value) is not int:
+        raise MetadataValidationError(code=40019, msg="episode should be an integer")
+    if not -(2**31) <= value < 2**31:
+        raise MetadataValidationError(code=40020, msg="episode outside signed 32-bit range")
+    return value
+
+
 def _normalize_resource_payload(payload):
     if not isinstance(payload, dict):
         raise MetadataValidationError(code=40001, msg="Invalid input data: JSON object expected")
@@ -1088,7 +1104,9 @@ def _normalize_resource_payload(payload):
             unknown_keys.append(field)
             continue
 
-        if field in ('season', 'episode'):
+        if field == 'episode':
+            normalized[field] = _normalize_episode(value)
+        elif field == 'season':
             normalized[field] = _normalize_positive_int_field(field, value)
         elif field in ('title', 'overview'):
             normalized[field] = _normalize_optional_text_field(field, value)
@@ -1423,6 +1441,7 @@ def _upsert_manual_library_memberships(movie, library_ids):
 def _sync_movie_season_metadata(movie, meta_data):
     if not isinstance(meta_data, dict):
         return {"upserted": 0, "deleted": 0}
+    scanner_adapter.sync_movie_series_metadata(movie, meta_data)
     return scanner_adapter.sync_movie_season_metadata(
         movie,
         meta_data.get('season_metadata'),
@@ -2217,9 +2236,12 @@ def _build_movie_resource_groups(movie, season_filter=None):
                 else season_data.get("episode_count")
             )
             season_poster = season_data.get("poster_url")
+            poster_assets = season_poster_asset_urls(movie, resource.season, season_poster)
             season_entry = {
                 **season_data,
                 "poster_url": season_poster or movie.cover,
+                "poster_asset_url": poster_assets["primary_url"],
+                "poster_asset_fallback_urls": poster_assets["fallback_urls"],
                 "poster_source": "season" if season_poster else ("movie_fallback" if movie.cover else "none"),
                 "has_distinct_poster": bool(season_poster and season_poster != movie.cover),
                 "resource_ids": [],
@@ -3534,7 +3556,7 @@ def _apply_metadata_rescrape_result(movie, result, unlock_fields=None):
             merge_result = scanner_adapter.merge_movie_records(movie, target_movie)
             movie = target_movie
         else:
-            movie.tmdb_id = target_tmdb_id
+            scanner_adapter.change_movie_metadata_identity(movie, target_tmdb_id)
 
     updated_fields, _ = scanner_adapter.update_movie_metadata(
         movie,
@@ -4544,6 +4566,33 @@ def list_movies():
     return api_response(data=data)
 
 
+@library_bp.route('/movies/missing-episodes', defaults={'id': None}, methods=['GET'])
+@library_bp.route('/movies/<uuid:id>/missing-episodes', methods=['GET'])
+def get_missing_episodes(id):
+    try:
+        movie_id = str(id) if id is not None else None
+        if id is None and "movie_id" in request.args:
+            movie_id = str(UUID(request.args["movie_id"]))
+        only_missing = _normalize_request_bool(request.args.get("only_missing"), field_name="only_missing")
+        include_specials = _normalize_request_bool(request.args.get("include_specials"), field_name="include_specials")
+        refresh = request.args.get("refresh", "auto").strip().lower()
+        if refresh not in REFRESH_MODES:
+            raise MetadataValidationError(code=40090, msg="refresh must be auto, true or false")
+    except MetadataValidationError as exc:
+        return api_error(code=exc.code, msg=exc.msg, http_status=400)
+    except ValueError:
+        return api_error(code=40090, msg="movie_id must be a UUID", http_status=400)
+
+    if movie_id and not can_current_user_access_movie_id(movie_id):
+        return api_error(code=40320, msg="Movie is not visible for current user", http_status=403)
+    data = scan_missing_episodes(
+        movie_id=movie_id, only_missing=only_missing, refresh=refresh, include_specials=include_specials,
+    )
+    if data is None:
+        return api_error(code=40401, msg="Visible series not found", http_status=404)
+    return api_response(data=data)
+
+
 @library_bp.route('/movies/<uuid:id>', methods=['GET'])
 def get_movie_detail(id):
     movie = db.session.get(Movie, str(id))
@@ -4795,21 +4844,41 @@ def get_movie_image_asset(id, kind):
     if not movie:
         return api_error(code=40401, msg="Movie not found", http_status=404)
 
+    return _serve_image_asset(
+        lambda refresh: resolve_movie_image_asset(movie, kind, refresh=refresh),
+        lambda: movie_image_original_url(movie, kind, validate=True),
+    )
+
+
+@library_bp.route('/movies/<uuid:id>/seasons/<int:season>/images/poster', methods=['GET'])
+def get_season_poster_asset(id, season):
+    movie = db.session.get(Movie, str(id))
+    if not movie:
+        return api_error(code=40401, msg="Movie not found", http_status=404)
+
+    return _serve_image_asset(
+        lambda refresh: resolve_season_poster_asset(movie, season, refresh=refresh),
+        lambda: season_poster_original_url(movie, season, validate=True),
+    )
+
+
+def _serve_image_asset(resolve, get_original_url):
     refresh = str(request.args.get("refresh") or "").strip().lower() in ("1", "true", "yes")
     try:
-        asset = resolve_movie_image_asset(movie, kind, refresh=refresh)
+        asset = resolve(refresh)
     except MovieImageAssetError as e:
-        try:
-            original_url = movie_image_original_url(movie, kind, validate=True)
-        except MovieImageAssetError:
-            original_url = None
-        if original_url and e.http_status >= 500:
-            response = redirect(original_url, code=302)
-            response.headers["Cache-Control"] = "private, max-age=60"
-            response.headers["X-Cyber-Image-Cache"] = "fallback_original"
-            response.headers["X-Cyber-Image-Fallback"] = "original"
-            response.headers["X-Cyber-Image-Error-Code"] = str(e.code)
-            return response
+        if e.http_status >= 500:
+            try:
+                original_url = get_original_url()
+            except MovieImageAssetError:
+                original_url = None
+            if original_url:
+                response = redirect(original_url, code=302)
+                response.headers["Cache-Control"] = "private, max-age=60"
+                response.headers["X-Cyber-Image-Cache"] = "fallback_original"
+                response.headers["X-Cyber-Image-Fallback"] = "original"
+                response.headers["X-Cyber-Image-Error-Code"] = str(e.code)
+                return response
         return api_error(code=e.code, msg=str(e), http_status=e.http_status)
 
     response = send_file(
@@ -5298,7 +5367,7 @@ def refresh_movie_metadata(id):
             merge_result = scanner_adapter.merge_movie_records(movie, target_movie)
             movie = target_movie
         else:
-            movie.tmdb_id = target_tmdb_id
+            scanner_adapter.change_movie_metadata_identity(movie, target_tmdb_id)
 
         updated_fields, _ = scanner_adapter.update_movie_metadata(
             movie,
@@ -5572,6 +5641,87 @@ def search_movie_metadata_candidates(id):
         return api_error(code=50202, msg="Metadata search failed", http_status=502)
 
 
+@library_bp.route('/resources/delete-index', methods=['POST'])
+def delete_resource_indexes():
+    from sqlalchemy.exc import SQLAlchemyError
+    from backend.app.models import History, ResourceSubtitle, ResourceSubtitleSetting, UserHiddenResource, UserSubtitleSetting
+    from backend.app.security import get_current_user, get_mcp_internal_principal, is_admin_request
+    from backend.app.services.audit import record_audit
+    from backend.app.services.mcp_scopes import LIBRARY_MANAGE, RESOURCE_CLEANUP, resource_delete_scope
+
+    principal = get_mcp_internal_principal()
+    if principal is None or principal.target_user_id is not None:
+        return api_error(code=40310, msg="MCP resource cleanup permission required", http_status=403)
+    scope = resource_delete_scope(principal)
+    if principal.scopes is not None and principal.tool_scope != scope:
+        return api_error(code=40310, msg="MCP resource cleanup permission required", http_status=403)
+    shared_delete = scope == LIBRARY_MANAGE and is_admin_request()
+    user = get_current_user()
+    personal_hide = scope == RESOURCE_CLEANUP and user is not None and user.id == principal.user_id
+    if not shared_delete and not personal_hide:
+        return api_error(code=40310, msg="MCP resource cleanup permission required", http_status=403)
+    body = request.get_json(silent=True)
+    if request.args or not isinstance(body, dict) or set(body) not in ({"resource_id"}, {"resource_ids"}):
+        return api_error(code=40000, msg="Pass only resource_id or resource_ids", http_status=400)
+    ids = [body["resource_id"]] if "resource_id" in body else body["resource_ids"]
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
+        return api_error(code=40000, msg="Expected 1 to 100 resource IDs", http_status=400)
+
+    results = []
+    seen = set()
+    for index, raw in enumerate(ids):
+        item = {"index": index, "resource_id": None, "success": False, "status": "invalid_id"}
+        results.append(item)
+        if not isinstance(raw, str) or len(raw) != 36:
+            continue
+        try:
+            rid = str(UUID(raw))
+        except ValueError:
+            continue
+        if rid != raw.lower():
+            continue
+        item["resource_id"] = rid
+        if rid in seen:
+            item["status"] = "duplicate"
+            continue
+        seen.add(rid)
+        # Independent commits keep earlier successes valid if a later ID fails.
+        try:
+            resource = MediaResource.query.filter_by(id=rid).first()
+            if resource is None or (personal_hide and not can_current_user_access_movie_id(resource.movie_id)):
+                db.session.rollback()
+                item["status"] = "not_found"
+                continue
+            if personal_hide:
+                db.session.add(UserHiddenResource(user_id=user.id, resource_id=rid))
+                record_audit("mcp.resource.index.hide", target_type="resource", target_id=rid)
+                db.session.commit()
+                item.update(success=True, status="hidden")
+                continue
+            History.query.filter_by(resource_id=rid).update({History.resource_id: None}, synchronize_session=False)
+            for model in (UserSubtitleSetting, ResourceSubtitleSetting, ResourceSubtitle, UserHiddenResource):
+                model.query.filter_by(resource_id=rid).delete(synchronize_session=False)
+            if MediaResource.query.filter_by(id=rid).delete(synchronize_session=False) != 1:
+                db.session.rollback()
+                item["status"] = "not_found"
+                continue
+            record_audit("mcp.resource.index.delete", target_type="resource", target_id=rid)
+            db.session.commit()
+            item.update(success=True, status="deleted")
+        except SQLAlchemyError:
+            db.session.rollback()
+            item["status"] = "database_error"
+    affected = sum(item["success"] for item in results)
+    return api_response(data={
+        "mode": "global" if shared_delete else "personal",
+        "total": len(ids),
+        "deleted": affected if shared_delete else 0,
+        "hidden": affected if personal_hide else 0,
+        "failed": len(ids) - affected,
+        "results": results,
+    })
+
+
 @library_bp.route('/resources/<uuid:id>/metadata', methods=['PATCH'])
 def update_resource_metadata(id):
     resource = db.session.get(MediaResource, str(id))
@@ -5792,7 +5942,7 @@ def match_movie_metadata(id):
             merge_result = scanner_adapter.merge_movie_records(movie, target_movie)
             movie = target_movie
         else:
-            movie.tmdb_id = target_tmdb_id
+            scanner_adapter.change_movie_metadata_identity(movie, target_tmdb_id)
 
         updated_fields, _ = scanner_adapter.update_movie_metadata(
             movie,

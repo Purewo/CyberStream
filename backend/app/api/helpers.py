@@ -2,6 +2,7 @@ from flask import request
 
 from backend.app.extensions import db
 from backend.app.models import History, MediaResource
+from backend.app.services.mcp_scopes import HISTORY_SYNC, request_allows_scope
 from backend.app.services.user_access import can_current_user_access_movie_id, current_user_id_for_personal_data
 
 
@@ -68,7 +69,7 @@ def _history_playback_payload(history_record, resource):
 
 def get_history_map(movie_ids):
     """批量查询影片最近观看记录，并保留具体资源与季级续播上下文。"""
-    if not movie_ids:
+    if not movie_ids or not request_allows_scope(HISTORY_SYNC):
         return {}
 
     rows = _scope_history_query(db.session.query(History, MediaResource)) \
@@ -114,7 +115,7 @@ def get_movie_user_history(movie_id):
 
 def get_resource_history_map(resource_ids):
     """批量查询资源级最近观看记录。"""
-    if not resource_ids:
+    if not resource_ids or not request_allows_scope(HISTORY_SYNC):
         return {}
 
     rows = _scope_history_query(db.session.query(History, MediaResource)) \

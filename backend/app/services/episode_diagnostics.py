@@ -45,7 +45,7 @@ def build_season_episode_diagnostics(resources, expected_episode_count=None):
             unnumbered_resource_ids.append(resource.id)
             continue
         if episode <= 0:
-            unnumbered_resource_ids.append(resource.id)
+            # Explicit pre-episodes are ordered but outside regular 1..N coverage.
             continue
         episode_resources[episode].append(resource.id)
 

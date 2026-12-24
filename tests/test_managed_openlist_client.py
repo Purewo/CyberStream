@@ -880,7 +880,7 @@ class ManagedOpenListClientTests(unittest.TestCase):
         self.assertFalse(started["requires_authorization_code"])
         self.assertTrue(started["oauth_state"])
 
-    def test_baidunetdisk_oauth_start_uses_builtin_public_client_by_default(self):
+    def test_baidunetdisk_oauth_start_requires_credentials(self):
         session = FakeBaiduNetdiskOpenListSession()
         client = ManagedOpenListClient(
             app_config={
@@ -896,18 +896,10 @@ class ManagedOpenListClientTests(unittest.TestCase):
             session=session,
         )
 
-        started = client.start_baidunetdisk_oauth(
-            redirect_uri="https://cyberstream.example/api/v1/storage/managed/baidunetdisk/oauth/callback",
-        )
-
-        self.assertIn(
-            f"client_id={ManagedOpenListClient.DEFAULT_BAIDUNETDISK_CLIENT_ID}",
-            started["authorization_url"],
-        )
-        self.assertIn("redirect_uri=oob", started["authorization_url"])
-        self.assertEqual("oob", started["callback_mode"])
-        self.assertTrue(started["requires_authorization_code"])
-        self.assertEqual("oob", started["oauth_redirect_uri"])
+        with self.assertRaisesRegex(ManagedAListError, "OAuth credentials are not configured"):
+            client.start_baidunetdisk_oauth(
+                redirect_uri="https://cyberstream.example/api/v1/storage/managed/baidunetdisk/oauth/callback",
+            )
 
     def test_baidunetdisk_oauth_complete_creates_openlist_storage(self):
         session = FakeBaiduNetdiskOpenListSession()

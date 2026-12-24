@@ -98,6 +98,16 @@ class CatalogVisibilityTests(unittest.TestCase):
         self.assertEqual("pending_review", visibility["reason"])
         self.assertNotIn(movie.id, self._list_movie_ids())
 
+        self.assertIn(movie.id, self._list_movie_ids({"needs_attention": "true"}))
+        self.assertNotIn(movie.id, self._list_movie_ids({"needs_attention": "false"}))
+
+    def test_attention_excludes_hidden_even_with_missing_cover(self):
+        hidden = self._movie("Hidden Incomplete", scraper_source="LOCAL_FALLBACK", cover="")
+        hidden.catalog_visibility_status = Movie.CATALOG_VISIBILITY_HIDDEN
+        db.session.commit()
+        visible = self._movie("Incomplete", scraper_source="LOCAL_FALLBACK", cover="")
+        self.assertEqual([visible.id], self._list_movie_ids({"needs_attention": "true"}))
+
     def test_catalog_visibility_force_field_is_strict_boolean(self):
         movie = self._movie("Strict Force")
 

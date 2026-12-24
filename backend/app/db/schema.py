@@ -1,7 +1,15 @@
 from sqlalchemy import inspect, text
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 
 SQLITE_COLUMN_PATCHES = {
+    "mcp_access": {
+        "token_scopes": "ALTER TABLE mcp_access ADD COLUMN token_scopes JSON",
+        "token_ciphertext": "ALTER TABLE mcp_access ADD COLUMN token_ciphertext BLOB",
+    },
+    "storage_sources": {
+        "owner_user_id": "ALTER TABLE storage_sources ADD COLUMN owner_user_id INTEGER REFERENCES users(id)",
+    },
     "media_resources": {
         "title": "ALTER TABLE media_resources ADD COLUMN title VARCHAR(255)",
         "overview": "ALTER TABLE media_resources ADD COLUMN overview TEXT",
@@ -11,11 +19,16 @@ SQLITE_COLUMN_PATCHES = {
         "poster": "ALTER TABLE movie_season_metadata ADD COLUMN poster VARCHAR(500)",
         "episode_count": "ALTER TABLE movie_season_metadata ADD COLUMN episode_count INTEGER",
         "aired_episode_count": "ALTER TABLE movie_season_metadata ADD COLUMN aired_episode_count INTEGER",
+        "episode_air_dates": "ALTER TABLE movie_season_metadata ADD COLUMN episode_air_dates JSON",
     },
     "library_sources": {
         "scraper_policy": "ALTER TABLE library_sources ADD COLUMN scraper_policy JSON",
     },
     "movies": {
+        "series_status": "ALTER TABLE movies ADD COLUMN series_status VARCHAR(40)",
+        "in_production": "ALTER TABLE movies ADD COLUMN in_production BOOLEAN",
+        "next_episode_to_air": "ALTER TABLE movies ADD COLUMN next_episode_to_air JSON",
+        "airing_metadata_refreshed_at": "ALTER TABLE movies ADD COLUMN airing_metadata_refreshed_at DATETIME",
         "catalog_visibility_status": "ALTER TABLE movies ADD COLUMN catalog_visibility_status VARCHAR(20) NOT NULL DEFAULT 'auto'",
         "catalog_visibility_note": "ALTER TABLE movies ADD COLUMN catalog_visibility_note TEXT",
         "catalog_visibility_updated_at": "ALTER TABLE movies ADD COLUMN catalog_visibility_updated_at DATETIME",
@@ -36,6 +49,10 @@ SQLITE_DROP_COLUMNS = {
 }
 
 SQLITE_INDEX_PATCHES = {
+    "storage_sources": [{
+        "name": "ix_storage_sources_owner_user_id",
+        "ddl": "CREATE INDEX IF NOT EXISTS ix_storage_sources_owner_user_id ON storage_sources (owner_user_id)",
+    }],
     "media_resources": [
         {
             "name": "uq_media_resources_source_path",
@@ -117,6 +134,7 @@ SQLITE_TABLE_PATCHES = {
             poster VARCHAR(500),
             episode_count INTEGER,
             aired_episode_count INTEGER,
+            episode_air_dates JSON,
             metadata_edited_at DATETIME,
             created_at DATETIME,
             updated_at DATETIME,
@@ -286,6 +304,10 @@ def ensure_sqlite_schema(engine):
     if engine.dialect.name != "sqlite":
         return
 
+    # Use model metadata for additive tables so indexes,
+    # constraints and defaults match fresh installs.
+    from backend.app.models import McpAccess, McpConfig, McpSession, UserHiddenResource
+
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
 
@@ -375,3 +397,9 @@ def ensure_sqlite_schema(engine):
                         )
 
                 conn.execute(text(index_patch["ddl"]))
+
+        for model in (McpConfig, McpAccess, McpSession, UserHiddenResource):
+            if model.__tablename__ not in existing_tables:
+                conn.execute(CreateTable(model.__table__, if_not_exists=True))
+                for index in model.__table__.indexes:
+                    conn.execute(CreateIndex(index, if_not_exists=True))

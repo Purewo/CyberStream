@@ -8,7 +8,11 @@ from backend.app.services.episode_diagnostics import (
     EPISODE_DIAGNOSTIC_ISSUES,
     build_movie_episode_diagnostics,
 )
-from backend.app.services.image_assets import movie_image_asset_urls, movie_image_source_info
+from backend.app.services.image_assets import (
+    movie_image_asset_urls,
+    movie_image_source_info,
+    season_poster_asset_urls,
+)
 from backend.app.services.playback import build_resource_playback
 from backend.app.services.subtitles import discover_resource_subtitles
 from backend.app.storage.source_registry import (
@@ -23,6 +27,14 @@ from backend.app.utils.genres import normalize_genres
 
 def generate_uuid():
     return str(uuid.uuid4())
+
+
+def _logged_in_source_owner_id():
+    from flask import g, has_request_context
+
+    if has_request_context() and getattr(g, "auth_via", None) == "session":
+        return getattr(getattr(g, "current_user", None), "id", None)
+    return None
 
 
 class StorageSource(db.Model):
@@ -40,6 +52,9 @@ class StorageSource(db.Model):
 
     # JSON 配置
     config = db.Column(JSON, nullable=False)
+    # Legacy/unattributed sources remain unusable for personal offline tasks.
+    owner_user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True,
+                              index=True, default=_logged_in_source_owner_id)
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -164,6 +179,7 @@ class StorageSource(db.Model):
 
         data = {
             "id": self.id,
+            "owner_user_id": self.owner_user_id,
             "name": self.name,
             "type": normalized_type,
             "display_name": display_name,
@@ -342,6 +358,40 @@ class User(db.Model):
         return data
 
 
+class McpConfig(db.Model):
+    __tablename__ = "mcp_config"
+    __table_args__ = (db.CheckConstraint("id = 1", name="ck_mcp_config_singleton"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    enabled = db.Column(db.Boolean, nullable=False, server_default=db.false())
+    allow_user_self_service = db.Column(db.Boolean, nullable=False, server_default=db.true())
+
+
+class McpAccess(db.Model):
+    __tablename__ = "mcp_access"
+
+    scope_key = db.Column(db.String(80), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), unique=True)
+    enabled = db.Column(db.Boolean, nullable=False, server_default=db.false())
+    token_hash = db.Column(db.String(64), unique=True)
+    token_prefix = db.Column(db.String(16))
+    token_suffix = db.Column(db.String(4))
+    token_created_at = db.Column(db.DateTime)
+    token_last_used_at = db.Column(db.DateTime)
+    vault_pin_version = db.Column(db.DateTime)
+    token_scopes = db.Column(db.JSON(none_as_null=True))
+    token_ciphertext = db.Column(db.LargeBinary)
+
+
+class McpSession(db.Model):
+    __tablename__ = "mcp_sessions"
+
+    session_hash = db.Column(db.String(64), primary_key=True)
+    credential_hash = db.Column(db.String(64), nullable=False, index=True)
+    protocol_version = db.Column(db.String(10), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+
+
 class UserLibraryRule(db.Model):
     """Per-user library visibility allow/deny rule."""
     __tablename__ = 'user_library_rules'
@@ -497,6 +547,10 @@ class Movie(db.Model):
 
     country = db.Column(db.String(50))
     scraper_source = db.Column(db.String(20))
+    series_status = db.Column(db.String(40))
+    in_production = db.Column(db.Boolean)
+    next_episode_to_air = db.Column(db.JSON)
+    airing_metadata_refreshed_at = db.Column(db.DateTime)
     catalog_visibility_status = db.Column(db.String(20), default=CATALOG_VISIBILITY_AUTO, nullable=False)
     catalog_visibility_note = db.Column(db.Text)
     catalog_visibility_updated_at = db.Column(db.DateTime)
@@ -587,6 +641,7 @@ class Movie(db.Model):
             season_poster = season_dict.get("poster_url")
             poster_url = season_poster or self.cover
             poster_source = "season" if season_poster else ("movie_fallback" if self.cover else "none")
+            poster_assets = season_poster_asset_urls(self, season, season_poster)
             episode_numbers = sorted(summary["episode_numbers"])
 
             cards.append({
@@ -598,6 +653,8 @@ class Movie(db.Model):
                 "overview": season_dict.get("overview"),
                 "air_date": season_dict.get("air_date"),
                 "poster_url": poster_url,
+                "poster_asset_url": poster_assets["primary_url"],
+                "poster_asset_fallback_urls": poster_assets["fallback_urls"],
                 "poster_source": poster_source,
                 "has_distinct_poster": bool(season_poster and season_poster != self.cover),
                 "resource_count": summary["resource_count"],
@@ -1069,7 +1126,39 @@ class Movie(db.Model):
             return True
         if state.get("confidence") == "low":
             return True
-        return bool(issue_codes & self.PENDING_REVIEW_ISSUE_CODES)
+        blockers = issue_codes & self.PENDING_REVIEW_ISSUE_CODES
+        if blockers != {"fallback_pipeline_match"}:
+            return bool(blockers)
+
+        # Keep fallback diagnostics visible even when the external match is reliable.
+        if not (state.get("is_external_match") and (self.tmdb_id or "").strip() and (self.cover or "").strip()):
+            return True
+        if (snapshot.get("diagnostics") or {}).get("low_confidence_resource_count"):
+            return True
+        try:
+            year = int(str(self.year))
+            if not 1800 <= year <= 2100:
+                return True
+            for resource in self.resources.all():
+                specs = resource.tech_specs or {}
+                if not isinstance(specs, dict):
+                    return True
+                analysis = specs.get("analysis") or {}
+                if not isinstance(analysis, dict):
+                    return True
+                scraping = analysis.get("scraping") or {}
+                cleaning = analysis.get("path_cleaning") or {}
+                if not isinstance(scraping, dict) or not isinstance(cleaning, dict):
+                    return True
+                confidence = scraping.get("confidence")
+                if confidence is not None and not 0.75 <= float(confidence) <= 1:
+                    return True
+                hint = cleaning.get("year_hint")
+                if hint not in (None, "") and abs(int(str(hint)) - year) > 1:
+                    return True
+        except (TypeError, ValueError, OverflowError):
+            return True
+        return False
 
     def apply_pending_review_default(self, *, created=False, previously_visible=False, note=None):
         status = self.normalize_catalog_visibility_status(self.catalog_visibility_status) or self.CATALOG_VISIBILITY_AUTO
@@ -1184,8 +1273,7 @@ class Movie(db.Model):
             season_count = len(season_cards)
         else:
             season_cards = []
-            season_count = self.resources.filter(MediaResource.season.isnot(None)) \
-                .with_entities(MediaResource.season).distinct().count()
+            season_count = len({resource.season for resource in resources if resource.season is not None})
         user_data = None
         if user_history:
             user_data_fields = (
@@ -1369,6 +1457,21 @@ class UserVaultSecret(db.Model):
     user = db.relationship('User')
 
 
+class CloudOfflineTask(db.Model):
+    """Account-bound offline audit, deliberately excluding URLs and cookies."""
+    __tablename__ = 'cloud_offline_tasks'
+
+    id = db.Column(db.String(36), primary_key=True, default=generate_uuid)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    source_id = db.Column(db.Integer, db.ForeignKey('storage_sources.id', ondelete='SET NULL'), nullable=True, index=True)
+    status = db.Column(db.String(20), nullable=False, default='running', index=True)
+    upstream_task_id = db.Column(db.String(255))
+    path = db.Column(db.Text)
+    reason = db.Column(db.String(80))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    finished_at = db.Column(db.DateTime)
+
+
 class MaintenanceJob(db.Model):
     """Persistent audit record for in-process maintenance jobs."""
     __tablename__ = 'maintenance_jobs'
@@ -1458,6 +1561,7 @@ class MovieSeasonMetadata(db.Model):
     poster = db.Column(db.String(500))
     episode_count = db.Column(db.Integer)
     aired_episode_count = db.Column(db.Integer)
+    episode_air_dates = db.Column(db.JSON)
     metadata_edited_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -1569,6 +1673,15 @@ class UserSubtitleSetting(db.Model):
 
     user = db.relationship('User')
     resource = db.relationship('MediaResource')
+
+
+class UserHiddenResource(db.Model):
+    __tablename__ = "user_hidden_resources"
+
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    resource_id = db.Column(
+        db.String(36), db.ForeignKey("media_resources.id", ondelete="CASCADE"), primary_key=True, index=True,
+    )
 
 
 class MediaResource(db.Model):

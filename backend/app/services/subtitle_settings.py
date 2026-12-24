@@ -5,6 +5,7 @@ from flask import has_app_context, has_request_context
 
 from backend.app.extensions import db
 from backend.app.security import get_current_user, is_admin_request, is_user_management_enabled
+from backend.app.services.mcp_scopes import SUBTITLE_ACCESS, request_allows_scope
 
 
 DEFAULT_SUBTITLE_SETTINGS = {
@@ -131,6 +132,8 @@ def build_subtitle_settings_payload(resource, row=None):
 
 
 def get_subtitle_settings_for_playback(resource):
+    if not request_allows_scope(SUBTITLE_ACCESS):
+        return {}
     payload = build_subtitle_settings_payload(resource)
     return {
         "settings": payload["settings"],

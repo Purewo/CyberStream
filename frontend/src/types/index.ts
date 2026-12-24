@@ -81,6 +81,50 @@ export interface ResourceSubtitlePlayback {
   discovery?: any;
 }
 
+export interface OnlineSubtitleProviderError {
+  provider_id?: string;
+  query?: string;
+  reason?: 'timeout' | 'error' | string;
+  message?: string;
+}
+
+export interface OnlineSubtitleCandidate {
+  id: string;
+  candidate_id?: string;
+  provider_id?: string;
+  source?: string;
+  title?: string;
+  name?: string;
+  film_name?: string;
+  format?: string;
+  format_normalized?: string;
+  language?: any;
+  rating?: string | number;
+  uploader?: string;
+  download_number?: string | number;
+  quality?: string;
+  file_size?: string;
+  update_time?: string;
+  season?: number;
+  episode?: number;
+  downloads?: Array<{ download_index?: number; [key: string]: any }>;
+  web_player?: { supported?: boolean; reason?: string | null };
+  [key: string]: any;
+}
+
+export interface OnlineSubtitleSearchResponse {
+  query?: string;
+  items?: OnlineSubtitleCandidate[];
+  count?: number;
+  count_by_provider?: Record<string, number>;
+  providers?: {
+    enabled?: string[];
+    default?: string[];
+    used?: string[];
+    errors?: OnlineSubtitleProviderError[];
+  };
+}
+
 export interface ResourcePlayback {
   stream_url: string | null;
   mime_type?: string;
@@ -271,6 +315,7 @@ export interface Movie {
   metadata_locked_fields?: string[];
   metadata_unlocked_fields?: string[];
   target_season?: number;
+  season_label?: string;
   has_multi_season_content?: boolean;
   season_cards?: SeasonCard[];
   user_data?: PlaybackUserData;
@@ -594,6 +639,7 @@ export interface StorageSource {
   config?: any;
   actions?: StorageSourceActions;
   health?: StorageSourceHealth;
+  requires_reauthorization?: boolean;
   config_valid?: boolean;
   config_error?: string;
   usage?: StorageSourceUsage;

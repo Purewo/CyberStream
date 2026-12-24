@@ -162,6 +162,15 @@ def _fetch(session: requests.Session, url: str) -> requests.Response:
     return r
 
 
+def _fetch_search_page(session: requests.Session, url: str) -> requests.Response:
+    response = _fetch(session, url)
+    if response.status_code >= 400:
+        raise RuntimeError(f"SrtKu search returned HTTP {response.status_code}")
+    if _is_waf_page(response):
+        raise RuntimeError("SrtKu search verification failed")
+    return response
+
+
 # ============================================================
 # 搜索影视条目
 # ============================================================
@@ -174,9 +183,7 @@ def search_film(keyword: str, page: int = 1, session: requests.Session | None = 
 
     s = session or make_session()
     url = f"{BASE}/search?q={quote(keyword)}&p={max(1, page)}"
-    r = _fetch(s, url)
-    if r.status_code >= 400:
-        return {"keyword": keyword, "page": page, "titles": [], "list_urls": []}
+    r = _fetch_search_page(s, url)
 
     tree = etree.HTML(r.text)
     titles = [t.strip() for t in tree.xpath("//div[@class='title']//p[contains(@class, 'tt')]//text()") if t and t.strip()]
@@ -208,9 +215,7 @@ def search_subtitle(list_url: str, session: requests.Session | None = None) -> l
         return []
 
     s = session or make_session()
-    r = _fetch(s, list_url)
-    if r.status_code >= 400:
-        return []
+    r = _fetch_search_page(s, list_url)
 
     tree = etree.HTML(r.text)
     trs = tree.xpath("//tbody//tr")

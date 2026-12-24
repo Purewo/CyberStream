@@ -18,10 +18,11 @@ import {
   Info,
   Github,
   ExternalLink,
+  Cpu,
 } from "lucide-react";
 import { MovieCard } from "../components/movies/Cards";
-import { Movie, UserSettings, Achievement, AchievementSummary, HomepageUserPrefs, Library } from "../types";
-import { THEMES, API_BASE, FILTERS } from "../constants";
+import { Movie, UserSettings, Achievement, AchievementSummary, HomepageUserPrefs, Library, StorageSource } from "../types";
+import { THEMES, DISPLAY_API_BASE, FILTERS } from "../constants";
 import { formatBytes, toast } from "../utils";
 import { platform } from "../platform";
 import { authService, AuthStatus } from "../api/auth";
@@ -30,6 +31,7 @@ import { ReviewWorkbench } from "./ReviewWorkbench";
 import { ScanSourceModal } from "./ScanSourceModal";
 import { AddStorageSourceModal } from "./AddStorageSourceModal";
 import { HomepageEditor } from "./HomepageEditor";
+import { McpSettingsPanel } from "./McpSettingsPanel";
 
 const ACHIEVEMENT_ICONS: Record<string, LucideIcon> = {
   Trophy, User, Shield, Lock, Zap, Clock, Database,
@@ -139,7 +141,9 @@ const PROTOCOLS = [
 
 const BackendServerCard: React.FC = () => {
   const isPc = platform().kind === 'pc';
-  const [value, setValue] = useState<string>(() => platform().getApiBase());
+  const [value, setValue] = useState<string>(() =>
+    isPc ? platform().getApiBase() : DISPLAY_API_BASE,
+  );
   const [saving, setSaving] = useState(false);
   // The Web build's API_BASE is baked in at build time, so editing is meaningless;
   // we still render the card read-only so users know which host they're hitting.
@@ -177,7 +181,7 @@ const BackendServerCard: React.FC = () => {
       <p className="text-xs text-gray-500 font-['Rajdhani'] mb-5 leading-relaxed">
         {isPc
           ? 'PC 客户端连接的后端 API 地址。保存后窗口会自动刷新。例：https://nas.local:5004/api'
-          : `当前 Web 构建固定连接：${API_BASE}（如需切换请在构建时修改 API_BASE）。`}
+          : `当前 Web 构建固定连接：${DISPLAY_API_BASE}（如需切换请在构建时修改 API_BASE）。`}
       </p>
       <div className="flex gap-2">
         <input
@@ -1050,8 +1054,11 @@ interface VaultPanelProps {
   onMovieSelect: (m: Movie) => void;
   onToggleFavorite: (m: Movie) => void;
   vaultState: import('../api/user').VaultAccessState | null;
+  vaultLoading?: boolean;
+  vaultError?: import('../api/user').VaultStatusError | null;
   onRefreshVaultStatus: () => Promise<import('../api/user').VaultAccessState | null>;
   onRefreshFavorites: () => Promise<void>;
+  onRelogin?: () => void;
 }
 
 const VaultPanel: React.FC<VaultPanelProps> = ({
@@ -1059,8 +1066,11 @@ const VaultPanel: React.FC<VaultPanelProps> = ({
   onMovieSelect,
   onToggleFavorite,
   vaultState,
+  vaultLoading = false,
+  vaultError = null,
   onRefreshVaultStatus,
   onRefreshFavorites,
+  onRelogin,
 }) => {
   // PIN 输入态：setup（首次/重设）/ unlock（已配置则解锁）。
   const [pin, setPin] = useState('');
@@ -1070,14 +1080,96 @@ const VaultPanel: React.FC<VaultPanelProps> = ({
   // 用户主动点了「修改 PIN」时切到 setup 流程（已 unlocked 状态下）
   const [changing, setChanging] = useState(false);
 
+  const handleRetryVault = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const next = await onRefreshVaultStatus();
+      if (next?.unlocked) {
+        await onRefreshFavorites();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!vaultState) {
-    // 没权限（普通用户）或还没拉到——给个无干扰提示
+    if (vaultLoading) {
+      return (
+        <div className="animate-in slide-in-from-right-4 fade-in duration-300">
+          <div className="h-64 border border-white/10 bg-[#0a0a12]/60 flex flex-col items-center justify-center text-gray-400 gap-4">
+            <Loader2 size={36} className="animate-spin text-primary/70" />
+            <span className="font-['Orbitron'] tracking-widest text-sm text-white">正在加载数据保险库</span>
+            <span className="text-xs text-gray-500 font-['Rajdhani']">正在同步当前账号的保险库访问状态…</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (vaultError?.kind === 'unauthorized') {
+      return (
+        <div className="animate-in slide-in-from-right-4 fade-in duration-300">
+          <div className="min-h-64 border border-amber-500/30 bg-[#0a0a12]/60 p-8 flex flex-col items-center justify-center text-center gap-4">
+            <KeyRound size={42} className="text-amber-400/80" />
+            <span className="font-['Orbitron'] tracking-widest text-white">登录状态已失效</span>
+            <span className="text-xs text-gray-400 font-['Rajdhani'] max-w-md leading-relaxed">
+              当前会话已过期或未登录，请重新登录后再访问个人数据保险库。
+            </span>
+            <div className="flex items-center gap-3 mt-1">
+              {onRelogin && (
+                <button
+                  type="button"
+                  onClick={onRelogin}
+                  className="px-4 py-2 text-xs font-['Orbitron'] font-bold border border-primary bg-primary/15 text-primary hover:bg-primary hover:text-black transition-colors"
+                >
+                  重新登录
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleRetryVault()}
+                className="px-4 py-2 text-xs font-['Orbitron'] border border-white/15 text-gray-300 hover:border-primary hover:text-primary transition-colors disabled:opacity-40"
+              >
+                {busy ? '重试中…' : '重试'}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (vaultError?.kind === 'forbidden') {
+      return (
+        <div className="animate-in slide-in-from-right-4 fade-in duration-300">
+          <div className="min-h-64 border border-white/10 bg-[#0a0a12]/60 p-8 flex flex-col items-center justify-center text-center gap-4">
+            <Shield size={44} className="text-gray-500 opacity-50" />
+            <span className="font-['Orbitron'] tracking-widest text-white">暂无数据保险库权限</span>
+            <span className="text-xs text-gray-400 font-['Rajdhani'] max-w-md leading-relaxed">
+              {vaultError.message || '当前账号无权访问数据保险库，请联系管理员确认账号权限与启用状态。'}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="animate-in slide-in-from-right-4 fade-in duration-300">
-        <div className="h-64 border border-white/10 bg-[#0a0a12]/40 flex flex-col items-center justify-center text-gray-600 gap-4">
-          <Shield size={48} className="opacity-20" />
-          <span className="font-['Orbitron'] tracking-widest">数据保险库不可用</span>
-          <span className="text-xs text-gray-500">请使用管理员账户登录后访问</span>
+        <div className="min-h-64 border border-red-500/25 bg-[#0a0a12]/60 p-8 flex flex-col items-center justify-center text-center gap-4">
+          <AlertTriangle size={42} className="text-red-400/80" />
+          <span className="font-['Orbitron'] tracking-widest text-white">数据保险库加载失败</span>
+          <span className="text-xs text-gray-400 font-['Rajdhani'] max-w-md leading-relaxed">
+            {vaultError?.message || '暂时无法获取数据保险库状态，请检查网络连接后重试。'}
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleRetryVault()}
+            className="mt-1 px-4 py-2 text-xs font-['Orbitron'] font-bold border border-primary text-primary hover:bg-primary hover:text-black transition-colors inline-flex items-center gap-2 disabled:opacity-40"
+          >
+            <RefreshCw size={13} className={busy ? 'animate-spin' : ''} />
+            {busy ? '加载中…' : '重新加载'}
+          </button>
         </div>
       </div>
     );
@@ -1449,6 +1541,8 @@ interface ProfilePageProps {
   onConsumeOpenAddResource?: () => void;
   // 保险库会话态。整个 app 共享，从 useUserData 透传过来
   vaultState?: import('../api/user').VaultAccessState | null;
+  vaultLoading?: boolean;
+  vaultError?: import('../api/user').VaultStatusError | null;
   onRefreshVaultStatus?: () => Promise<import('../api/user').VaultAccessState | null>;
   onRefreshFavorites?: () => Promise<void>;
   // 退出登录后由父级 App 重置 authStatus，让登录门重新弹出。
@@ -1592,6 +1686,26 @@ const AddSourceButton: React.FC<{ onClick: () => void }> = ({ onClick }) => {
   );
 };
 
+const storageSourceNeedsReauthorization = (source: StorageSource) => {
+  const reason = String(source.health?.reason || '').toLowerCase();
+  return Boolean(source.requires_reauthorization) || reason === 'auth_expired';
+};
+
+const storageSourceHealthText = (source: StorageSource) => {
+  if (storageSourceNeedsReauthorization(source)) {
+    return '光鸭登录已过期，请重新授权';
+  }
+  return source.health?.message || source.health?.reason || '';
+};
+
+const maskPhoneNumber = (phoneNumber: string) => {
+  const value = phoneNumber.trim();
+  if (!value) return '绑定手机号';
+  if (value.length <= 4) return value;
+  const prefixLength = Math.min(3, Math.max(1, value.length - 4));
+  return `${value.slice(0, prefixLength)}******${value.slice(-4)}`;
+};
+
 export const ProfilePage: React.FC<ProfilePageProps> = ({
   settings,
   setSettings,
@@ -1607,6 +1721,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   initialOpenAddResource = false,
   onConsumeOpenAddResource,
   vaultState = null,
+  vaultLoading = false,
+  vaultError = null,
   onRefreshVaultStatus = async () => null,
   onRefreshFavorites = async () => {},
   onLoggedOut,
@@ -1648,6 +1764,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     pendingMsg: string;
   } | null>(null);
   const reloginPollTimerRef = useRef<number | null>(null);
+  const [smsReloginState, setSmsReloginState] = useState<{
+    sourceId: number;
+    sourceName: string;
+    maskedPhone: string;
+    phoneNumber: string;
+    code: string;
+    busy: boolean;
+    sent: boolean;
+    needsPhone: boolean;
+    error?: string;
+  } | null>(null);
 
   // 取消重新登录：清 timer + 关 modal。pollLoop 里用 reloginState 做 cancellation
   // sentinel——modal 关闭后 setReloginState(null)，下一次 poll 看到 null 直接退出。
@@ -1743,6 +1870,133 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       pendingMsg: '请用 App 扫描二维码',
     }));
     reloginPollTimerRef.current = window.setTimeout(() => pollReloginLoop(slug, sourceId), 2500);
+  };
+
+  const closeSmsReloginModal = () => {
+    setSmsReloginState(null);
+  };
+
+  const requestGuangyapanReloginSms = async (
+    sourceId: number,
+    sourceName: string,
+    phoneNumber: string = '',
+  ) => {
+    setSmsReloginState((prev) => prev && prev.sourceId === sourceId ? ({
+      ...prev,
+      busy: true,
+      error: undefined,
+    }) : ({
+      sourceId,
+      sourceName,
+      maskedPhone: '',
+      phoneNumber,
+      code: '',
+      busy: true,
+      sent: false,
+      needsPhone: false,
+      error: undefined,
+    }));
+    const { storageService } = await import('../api');
+    const trimmedPhone = phoneNumber.trim();
+    const res = await storageService.restartGuangyapanSms(
+      sourceId,
+      trimmedPhone ? { phoneNumber: trimmedPhone } : {},
+    );
+    if (!res.ok) {
+      const msg = res.msg || '重新发送验证码失败';
+      const needsPhone =
+        res.code === 40001 ||
+        /phone_number|手机号|手机/.test(msg);
+      if (needsPhone) {
+        setSmsReloginState((prev) => prev && ({
+          ...prev,
+          busy: false,
+          sent: false,
+          needsPhone: true,
+          error: '请重新输入光鸭手机号后发送验证码',
+        }));
+        return;
+      }
+      toast.error(msg);
+      closeSmsReloginModal();
+      return;
+    }
+    const source = res.data?.source || {};
+    const maskedPhone =
+      source?.config?.phone_number_masked ||
+      res.data?.phone_number_masked ||
+      maskPhoneNumber(trimmedPhone);
+    setSmsReloginState((prev) => prev && ({
+      ...prev,
+      maskedPhone,
+      phoneNumber: trimmedPhone,
+      busy: false,
+      sent: true,
+      needsPhone: false,
+      error: undefined,
+    }));
+    toast.success('验证码已发送');
+  };
+
+  const handleStartGuangyapanRelogin = async (
+    sourceId: number,
+    sourceName: string,
+  ) => {
+    setSmsReloginState({
+      sourceId,
+      sourceName,
+      maskedPhone: '',
+      phoneNumber: '',
+      code: '',
+      busy: true,
+      sent: false,
+      needsPhone: false,
+      error: undefined,
+    });
+    await requestGuangyapanReloginSms(sourceId, sourceName);
+  };
+
+  const handleSendGuangyapanReloginSms = async () => {
+    if (!smsReloginState || smsReloginState.busy) return;
+    const phoneNumber = smsReloginState.phoneNumber.trim();
+    if (smsReloginState.needsPhone && !phoneNumber) {
+      setSmsReloginState((prev) => prev && ({
+        ...prev,
+        error: '请填写光鸭手机号',
+      }));
+      return;
+    }
+    await requestGuangyapanReloginSms(
+      smsReloginState.sourceId,
+      smsReloginState.sourceName,
+      phoneNumber,
+    );
+  };
+
+  const handleVerifyGuangyapanRelogin = async () => {
+    if (!smsReloginState || smsReloginState.busy) return;
+    const code = smsReloginState.code.trim();
+    if (!code) {
+      toast.error('请填写验证码');
+      return;
+    }
+    setSmsReloginState((prev) => prev && ({ ...prev, busy: true }));
+    const { storageService } = await import('../api');
+    const res = await storageService.verifyGuangyapanSms(smsReloginState.sourceId, code);
+    if (!res.ok) {
+      toast.error(res.msg || '验证码校验失败');
+      setSmsReloginState((prev) => prev && ({ ...prev, busy: false }));
+      return;
+    }
+    const authState = res.data?.auth_state;
+    if (authState !== 'ready') {
+      toast.error(`挂载未就绪 (${authState ?? 'unknown'})`);
+      setSmsReloginState((prev) => prev && ({ ...prev, busy: false }));
+      return;
+    }
+    toast.success('光鸭云盘重新授权成功，挂载点已恢复');
+    closeSmsReloginModal();
+    await loadResources();
   };
 
   // 手动刷新存储源根目录缓存：调 /v1/storage/sources/{id}/refresh，底层让 alist
@@ -1892,7 +2146,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       const { storageService } = await import("../api");
       const [ptypes, sources] = await Promise.all([
         storageService.getProviderTypes(),
-        storageService.getSources(),
+        storageService.getSources({ includeHealth: true }),
       ]);
       setProviderTypes(ptypes);
 
@@ -1900,7 +2154,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       setStorageSources(
         sources.map((s: any) => ({
           ...s,
-          health: { status: "checking", reason: "连接测试中..." },
+          health: s.health || { status: "checking", reason: "连接测试中..." },
         })),
       );
 
@@ -2567,6 +2821,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             onLoggedOut={onLoggedOut}
           />
         );
+      case "MCP":
+        return (
+          <McpSettingsPanel
+            authStatus={authStatus}
+            vaultState={vaultState}
+            onNavigateToVault={() => setActiveTab("VAULT")}
+          />
+        );
       case "VAULT":
         return (
           <VaultPanel
@@ -2574,8 +2836,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             onMovieSelect={onMovieSelect}
             onToggleFavorite={onToggleFavorite}
             vaultState={vaultState}
+            vaultLoading={vaultLoading}
+            vaultError={vaultError}
             onRefreshVaultStatus={onRefreshVaultStatus}
             onRefreshFavorites={onRefreshFavorites}
+            onRelogin={onLoggedOut}
           />
         );
       case "MEDALS": {
@@ -2726,7 +2991,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity"></div>
 
                   {/* Status Badge */}
-                  {res.health?.status === "online" ? (
+                  {storageSourceNeedsReauthorization(res) ? (
+                    <div
+                      className="absolute top-2 right-2 text-[9px] text-amber-400 flex items-center gap-1 font-['Rajdhani'] tracking-widest border border-amber-500/40 bg-amber-500/10 rounded-full px-2 py-0.5 shadow-[0_0_8px_rgba(245,158,11,0.25)] z-20"
+                      title="光鸭登录已过期，请重新授权"
+                    >
+                      <div className="w-1.5 h-1.5 bg-amber-400 rounded-full animate-pulse"></div>{" "}
+                      登录过期
+                    </div>
+                  ) : res.health?.status === "online" ? (
                     <div className="absolute top-2 right-2 text-[9px] text-green-500 flex items-center gap-1 font-['Rajdhani'] tracking-widest border border-green-500/30 bg-green-500/10 rounded-full px-2 py-0.5 shadow-[0_0_8px_rgba(34,197,94,0.2)] z-20">
                       <div className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse"></div>{" "}
                       在线
@@ -2808,19 +3081,30 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </div>
 
                   <div className="flex-1 relative z-10">
-                    {res.health?.reason &&
-                      res.health.status !== "online" &&
-                      !["ok", "success"].includes(
-                        res.health.reason.toLowerCase(),
-                      ) && (
+                    {storageSourceHealthText(res) &&
+                      (storageSourceNeedsReauthorization(res) ||
+                        (res.health?.status !== "online" &&
+                          !["ok", "success"].includes(
+                            String(res.health?.reason || '').toLowerCase(),
+                          ))) && (
                         <div
-                          className="text-[9px] text-red-500 mb-2 truncate bg-red-500/10 border border-red-500/20 px-1.5 py-1 rounded-md w-full font-['Rajdhani'] flex items-center gap-1"
-                          title={res.health.reason}
+                          className={`text-[9px] mb-2 truncate px-1.5 py-1 rounded-md w-full font-['Rajdhani'] flex items-center gap-1 ${
+                            storageSourceNeedsReauthorization(res)
+                              ? 'text-amber-300 bg-amber-500/10 border border-amber-500/30'
+                              : 'text-red-500 bg-red-500/10 border border-red-500/20'
+                          }`}
+                          title={storageSourceHealthText(res)}
                         >
-                          <span className="shrink-0 w-2.5 h-2.5 rounded-full bg-red-500/20 border border-red-500/50 flex items-center justify-center text-[7px] font-bold">
+                          <span
+                            className={`shrink-0 w-2.5 h-2.5 rounded-full flex items-center justify-center text-[7px] font-bold ${
+                              storageSourceNeedsReauthorization(res)
+                                ? 'bg-amber-500/20 border border-amber-500/50'
+                                : 'bg-red-500/20 border border-red-500/50'
+                            }`}
+                          >
                             !
                           </span>
-                          <span className="truncate">{res.health.reason}</span>
+                          <span className="truncate">{storageSourceHealthText(res)}</span>
                         </div>
                       )}
 
@@ -2863,6 +3147,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-amber-500/50 text-amber-500/70 hover:text-amber-400 hover:bg-amber-500/10 hover:shadow-[0_0_15px_rgba(245,158,11,0.4)] transition-all duration-300 group/btn"
                       >
                         <QrCode
+                          size={14}
+                          className="group-hover/btn:scale-110 transition-transform"
+                        />
+                      </button>
+                    )}
+                    {res.type === 'guangyapan' && (
+                      <button
+                        title={
+                          storageSourceNeedsReauthorization(res)
+                            ? '光鸭登录已过期，请重新短信授权'
+                            : '重新发送光鸭短信验证码授权，不会重建挂载点'
+                        }
+                        onClick={() => handleStartGuangyapanRelogin(res.id, res.name || res.display_name || '光鸭云盘')}
+                        className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-amber-500/50 text-amber-500/70 hover:text-amber-400 hover:bg-amber-500/10 hover:shadow-[0_0_15px_rgba(245,158,11,0.4)] transition-all duration-300 group/btn"
+                      >
+                        <KeyRound
                           size={14}
                           className="group-hover/btn:scale-110 transition-transform"
                         />
@@ -3234,6 +3534,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             { id: "APPEARANCE", icon: <Palette size={18} />, label: "主页设置" },
             { id: "IDENTITY", icon: <User size={18} />, label: "身份信息" },
             { id: "ACCOUNT", icon: <KeyRound size={18} />, label: "账号管理" },
+            { id: "MCP", icon: <Cpu size={18} />, label: "MCP 服务" },
             { id: "VAULT", icon: <Shield size={18} />, label: "数据保险库" },
             { id: "MEDALS", icon: <Trophy size={18} />, label: "成就奖章" },
             {
@@ -3820,6 +4121,129 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             </div>
             <p className="text-[10px] text-gray-600 font-['Rajdhani'] mt-3 leading-relaxed">
               账号在其他设备登录会顶号导致 token 失效。重新扫码不会破坏资源索引和专辑绑定，源 ID 保持不变。
+            </p>
+          </div>
+        </div>
+      )}
+
+      {smsReloginState && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm">
+          <div
+            className="relative bg-[#0a0a12] rounded-xl p-6 w-[420px] max-w-[92vw]"
+            style={{ border: '1px solid rgba(245, 158, 11, 0.65)', boxShadow: '0 0 30px rgba(245, 158, 11, 0.2)' }}
+          >
+            <button
+              onClick={closeSmsReloginModal}
+              className="absolute top-3 right-3 text-gray-500 hover:text-amber-400 transition-colors"
+              title="关闭"
+            >
+              <X size={18} />
+            </button>
+            <h3 className="text-base font-['Orbitron'] font-bold text-amber-400 tracking-widest mb-1 flex items-center gap-2">
+              <KeyRound size={16} /> 光鸭重新授权
+            </h3>
+            <p className="text-[11px] text-gray-500 font-['Rajdhani'] mb-4 truncate">
+              「{smsReloginState.sourceName}」 · Source #{smsReloginState.sourceId}
+            </p>
+
+            <div className="bg-black/40 border border-amber-500/30 rounded-lg p-4 flex flex-col gap-3">
+              {smsReloginState.sent ? (
+                <>
+                  <div className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-lg p-3 flex items-center gap-2">
+                    <Check size={14} />
+                    验证码已发送至 <span className="font-mono font-bold">{smsReloginState.maskedPhone || '绑定手机号'}</span>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-['Orbitron'] tracking-widest text-gray-500 mb-1.5 uppercase">
+                      短信验证码
+                    </label>
+                    <input
+                      type="text"
+                      value={smsReloginState.code}
+                      onChange={(e) =>
+                        setSmsReloginState((prev) => prev && ({
+                          ...prev,
+                          code: e.target.value.replace(/\s+/g, ''),
+                        }))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleVerifyGuangyapanRelogin();
+                      }}
+                      placeholder="收到的验证码"
+                      autoFocus
+                      inputMode="numeric"
+                      disabled={smsReloginState.busy}
+                      className="w-full bg-black/40 border border-amber-500/30 hover:border-amber-500/60 focus:border-amber-400 focus:bg-black/60 focus:shadow-[0_0_15px_rgba(245,158,11,0.2)] rounded-lg p-2.5 text-base text-white focus:outline-none transition-all font-mono tracking-[0.3em] text-center disabled:opacity-60"
+                    />
+                  </div>
+                  {smsReloginState.error && (
+                    <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+                      {smsReloginState.error}
+                    </div>
+                  )}
+                  <button
+                    onClick={handleVerifyGuangyapanRelogin}
+                    disabled={smsReloginState.busy || !smsReloginState.code.trim()}
+                    className="w-full py-2.5 rounded-lg bg-amber-500/20 border border-amber-500 text-amber-300 hover:bg-amber-500 hover:text-black hover:shadow-[0_0_20px_rgba(245,158,11,0.35)] text-sm font-['Orbitron'] font-bold transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {smsReloginState.busy ? (
+                      <Loader2 size={16} className="animate-spin" />
+                    ) : (
+                      <KeyRound size={16} />
+                    )}
+                    验证并恢复挂载
+                  </button>
+                </>
+              ) : smsReloginState.busy ? (
+                <div className="min-h-[132px] flex flex-col items-center justify-center gap-3 text-amber-300 font-['Rajdhani']">
+                  <Loader2 size={28} className="animate-spin" />
+                  正在发送验证码...
+                </div>
+              ) : (
+                <>
+                  {smsReloginState.needsPhone && (
+                    <div>
+                      <label className="block text-[10px] font-['Orbitron'] tracking-widest text-gray-500 mb-1.5 uppercase">
+                        光鸭手机号
+                      </label>
+                      <input
+                        type="tel"
+                        value={smsReloginState.phoneNumber}
+                        onChange={(e) =>
+                          setSmsReloginState((prev) => prev && ({
+                            ...prev,
+                            phoneNumber: e.target.value,
+                            error: undefined,
+                          }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSendGuangyapanReloginSms();
+                        }}
+                        placeholder="+8613800001234"
+                        autoFocus
+                        className="w-full bg-black/40 border border-amber-500/30 hover:border-amber-500/60 focus:border-amber-400 focus:bg-black/60 focus:shadow-[0_0_15px_rgba(245,158,11,0.2)] rounded-lg p-2.5 text-sm text-white focus:outline-none transition-all font-mono"
+                      />
+                    </div>
+                  )}
+                  {smsReloginState.error && (
+                    <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">
+                      {smsReloginState.error}
+                    </div>
+                  )}
+                  <button
+                    onClick={handleSendGuangyapanReloginSms}
+                    disabled={smsReloginState.busy || (smsReloginState.needsPhone && !smsReloginState.phoneNumber.trim())}
+                    className="w-full py-2.5 rounded-lg bg-amber-500/20 border border-amber-500 text-amber-300 hover:bg-amber-500 hover:text-black hover:shadow-[0_0_20px_rgba(245,158,11,0.35)] text-sm font-['Orbitron'] font-bold transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <KeyRound size={16} />
+                    发送验证码
+                  </button>
+                </>
+              )}
+            </div>
+
+            <p className="text-[10px] text-gray-600 font-['Rajdhani'] mt-3 leading-relaxed">
+              重新授权不会破坏资源索引和专辑绑定，源 ID 保持不变。
             </p>
           </div>
         </div>

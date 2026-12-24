@@ -6,7 +6,7 @@
 
 存储无关 · 元数据可溯源 · 真技术规格 · 真本地播放器 handoff
 
-[English](README.en.md) · [架构说明](docs/ARCHITECTURE.md) · [API 总览](docs/API_OVERVIEW.md) · [运行手册](docs/RUNBOOK.md) · [测试清单](docs/TEST_CHECKLIST.md)
+[English](README.en.md) · [架构说明](docs/ARCHITECTURE.md) · [API 总览](docs/API_OVERVIEW.md) · [测试清单](docs/TEST_CHECKLIST.md)
 
 </div>
 
@@ -24,29 +24,6 @@ CyberStream 是一套自托管的影视库系统：自己掌握的存储、自�
 - 你在乎 **元数据来源**——TMDB / Bangumi / NFO / 本地 fallback 各拿什么字段、为什么这么拿、能不能锁定不被覆盖？审查工作台和字段锁定都给你。
 
 如果你是"够用就行"的用户，这套系统对你来说会显得过于复杂。如果你是把片库当工程来经营的人，欢迎进入。
-
----
-
-## 截图
-
-<table>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/01-home.png" alt="首页 · 自适应主背景与多分区横向 carousel" /></td>
-    <td width="50%"><img src="docs/screenshots/02-movie-detail.png" alt="影片详情页 · 真技术规格徽章 + 七大外部播放器一键直拉" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>首页 · 主背景跟随选中影片，多分区横向 carousel 一屏到底</sub></td>
-    <td align="center"><sub>影片详情 · REMUX / 4K / HDR10 / Dolby Atmos 真技术规格徽章 + 7 个外部播放器入口</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/03-governance.png" alt="资源治理 · 剧集审查工作台" /></td>
-    <td width="50%"><img src="docs/screenshots/04-subtitle-manager.png" alt="字幕管理 · 同目录字幕 + 在线字幕一站式管理" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>资源治理 · 缺集 / 重复集号 / 集数漂移一屏诊断</sub></td>
-    <td align="center"><sub>字幕管理 · 现用字幕 + SubHD / 字幕库在线检索，候选优先级 srt &gt; 未知 &gt; sup</sub></td>
-  </tr>
-</table>
 
 ---
 
@@ -192,7 +169,6 @@ npm run lint         # 仅类型检查（无 ESLint）
 | 主题 | 路径 |
 |---|---|
 | Agent 项目记忆 | [AGENTS.md](AGENTS.md) |
-| 项目移交 | [docs/PROJECT_HANDOVER.md](docs/PROJECT_HANDOVER.md) |
 | 项目进度 | [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md) |
 | **PC 客户端目标 (v1)** | [docs/PC_CLIENT_GOAL.md](docs/PC_CLIENT_GOAL.md) |
 | 架构说明 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
@@ -205,7 +181,6 @@ npm run lint         # 仅类型检查（无 ESLint）
 | 审查工作台前端接入 | [docs/FRONTEND_REVIEW_WORKBENCH_INTEGRATION.md](docs/FRONTEND_REVIEW_WORKBENCH_INTEGRATION.md) |
 | 用户管理前端接入 | [docs/FRONTEND_USER_MANAGEMENT_INTEGRATION.md](docs/FRONTEND_USER_MANAGEMENT_INTEGRATION.md) |
 | 配置项参考 | [docs/CONFIG_REFERENCE.md](docs/CONFIG_REFERENCE.md) |
-| 运行手册 | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
 | 测试清单 | [docs/TEST_CHECKLIST.md](docs/TEST_CHECKLIST.md) |
 | 版本管理 | [docs/VERSIONING.md](docs/VERSIONING.md) |
 | 维护待办 | [docs/MAINTENANCE_TODO.md](docs/MAINTENANCE_TODO.md) |

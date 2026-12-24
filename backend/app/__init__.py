@@ -1,4 +1,4 @@
-from flask import Flask
+from flask import Flask, request
 from flask_cors import CORS
 from sqlalchemy import text
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -15,8 +15,9 @@ from backend.app.api.player_routes import player_bp
 from backend.app.api.homepage_routes import homepage_bp
 from backend.app.api.auth_routes import auth_bp
 from backend.app.api.docs_routes import docs_bp
-from backend.app.api.aggregator_routes import aggregator_bp
-from backend.app.security import require_api_token
+from backend.app.api.mcp_routes import mcp_bp
+from backend.app.security import personal_resource_view_user_id, require_api_token
+from backend.app.services.mcp_service import initialize_mcp_config
 from backend.app.services.users import bootstrap_admin
 
 
@@ -46,11 +47,23 @@ def create_app(config_overrides=None):
     app.config["SESSION_COOKIE_SAMESITE"] = app.config.get("SESSION_COOKIE_SAMESITE", "Lax")
     app.config["PERMANENT_SESSION_LIFETIME"] = app.config.get("PERMANENT_SESSION_LIFETIME")
 
-    # 显式配置 CORS：默认兼容开发环境；托管模式应通过 CYBER_CORS_ORIGINS 收紧来源白名单。
+    @app.after_request
+    def vary_cors_origin(response):
+        # Vary even without a match so caches keep granted and ungranted responses apart.
+        response.vary.add("Origin")
+        if request.method in {"GET", "HEAD"} and personal_resource_view_user_id() is not None:
+            response.cache_control.private = True
+            response.cache_control.no_store = True
+        return response
+
+    # Default to loopback and the explicit Tauri Origin; deployments can override.
     CORS(
         app,
-        resources={r"/*": {"origins": app.config.get("CORS_ORIGINS", "*")}},
-        supports_credentials=bool(app.config.get("CORS_SUPPORTS_CREDENTIALS", False)),
+        resources={r"/*": {"origins": app.config["CORS_ORIGINS"]}},
+        supports_credentials=bool(app.config["CORS_SUPPORTS_CREDENTIALS"]),
+        send_wildcard=False,
+        always_send=False,
+        vary_header=True,
     )
 
     # 使用重命名后的变量进行初始化，彻底避免 AttributeError
@@ -98,12 +111,13 @@ def create_app(config_overrides=None):
     app.register_blueprint(homepage_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(docs_bp)
-    app.register_blueprint(aggregator_bp)
+    app.register_blueprint(mcp_bp)
 
     # 初始化数据库表
     with app.app_context():
         ensure_sqlite_schema(db_ext.engine)
         db_ext.create_all()
+        initialize_mcp_config()
         bootstrap_admin(app)
 
     return app

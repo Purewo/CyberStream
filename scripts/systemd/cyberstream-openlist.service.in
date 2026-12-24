@@ -1,0 +1,20 @@
+[Unit]
+Description=CyberStream managed OpenList
+Wants=network-online.target
+After=network-online.target
+PartOf=cyberstream-backend.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@HOME@/.local/share/cyberstream-runtime
+ExecStart=@HOME@/.local/bin/openlist server --data @HOME@/.local/share/cyberstream-runtime/openlist
+ExecStartPost=/usr/bin/python3 /usr/local/lib/cyberstream/wait_managed_storage.py --name OpenList --url http://127.0.0.1:5245 --timeout 30
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=40
+TimeoutStopSec=20
+KillMode=control-group
+UMask=0077
