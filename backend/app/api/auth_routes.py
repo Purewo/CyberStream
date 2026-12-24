@@ -13,6 +13,7 @@ from backend.app.services.user_access import build_user_visibility_preview, visi
 from backend.app.services.users import (
     UserValidationError,
     bump_user_session_version,
+    ensure_name_allowed_for_role,
     ensure_user_keeps_admin_access,
     normalize_library_rules_payload,
     normalize_bool,
@@ -184,7 +185,12 @@ def update_profile():
 
     payload = _json_payload()
     if "display_name" in payload:
-        user.display_name = str(payload.get("display_name") or user.username).strip() or user.username
+        display_name = str(payload.get("display_name") or user.username).strip() or user.username
+        try:
+            ensure_name_allowed_for_role(user.role, display_name=display_name)
+        except UserValidationError as e:
+            return api_error(code=e.code, msg=e.message, http_status=e.http_status)
+        user.display_name = display_name
     record_audit(
         "user.profile.update",
         target_type="user",
@@ -249,6 +255,7 @@ def create_user():
         password = normalize_password(payload.get("password"))
         role = normalize_role(payload.get("role", User.ROLE_USER))
         is_enabled = normalize_bool(payload.get("is_enabled"), default=True, field_name="is_enabled")
+        ensure_name_allowed_for_role(role, username=username, display_name=payload.get("display_name"))
     except UserValidationError as e:
         return api_error(code=e.code, msg=e.message, http_status=e.http_status)
 
@@ -324,6 +331,12 @@ def update_user(user_id):
             next_enabled = normalize_bool(payload.get("is_enabled"), default=bool(user.is_enabled), field_name="is_enabled")
         ensure_user_keeps_admin_access(user, target_role=next_role, target_enabled=next_enabled)
         role_changed = next_role != user.role
+        # Existing accounts stay editable; only a new name or a demotion is checked.
+        ensure_name_allowed_for_role(
+            next_role,
+            username=user.username if role_changed else None,
+            display_name=user.display_name if role_changed or "display_name" in payload else None,
+        )
         enabled_changed = next_enabled != bool(user.is_enabled)
         user.role = next_role
         user.is_enabled = next_enabled

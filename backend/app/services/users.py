@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime
 
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -11,6 +12,7 @@ from backend.app.services.user_access import clear_user_access_cache
 
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,80}$")
+RESERVED_ADMIN_NAME = "admin"
 
 
 class UserValidationError(ValueError):
@@ -26,6 +28,20 @@ def normalize_username(value):
     if not USERNAME_RE.fullmatch(username):
         raise UserValidationError("username must be 3-80 chars and use letters, numbers, dot, underscore, @ or dash")
     return username
+
+
+def is_reserved_admin_name(value):
+    # NFKC folds full-width letters, so visually identical variants are covered too.
+    return unicodedata.normalize("NFKC", str(value or "")).strip().casefold() == RESERVED_ADMIN_NAME
+
+
+def ensure_name_allowed_for_role(role, *, username=None, display_name=None):
+    """Only administrators may be called "admin", in any letter case."""
+    if role == User.ROLE_ADMIN:
+        return
+    for field, value in (("username", username), ("display_name", display_name)):
+        if is_reserved_admin_name(value):
+            raise UserValidationError(f"{field} 'admin' is reserved for administrators", code=40095)
 
 
 def normalize_password(value):

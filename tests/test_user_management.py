@@ -281,6 +281,37 @@ class UserManagementTests(unittest.TestCase):
         self.assertEqual(User.ROLE_ADMIN, admin.role)
         self.assertTrue(admin.is_enabled)
 
+    def test_admin_name_is_reserved_for_administrators(self):
+        app = self.create_enabled_app()
+        admin_client = app.test_client()
+        viewer_client = app.test_client()
+        self._user("root", role=User.ROLE_ADMIN)
+        named_admin = self._user("admin", role=User.ROLE_ADMIN)
+        viewer = self._user("viewer")
+        self._login(admin_client, "root")
+        self._login(viewer_client, "viewer")
+        base = {"password": "password-123"}
+
+        rejected = [
+            admin_client.post("/api/v1/admin/users", json={**base, "username": "Admin", "role": "user"}),
+            admin_client.post("/api/v1/admin/users", json={**base, "username": "guest", "display_name": " ADMIN ", "role": "user"}),
+            admin_client.patch(f"/api/v1/admin/users/{viewer.id}", json={"display_name": "admin"}),
+            admin_client.patch(f"/api/v1/admin/users/{named_admin.id}", json={"role": "user"}),
+            viewer_client.patch("/api/v1/user/profile", json={"display_name": "\uff21dmin"}),
+        ]
+        for response in rejected:
+            self.assertEqual(400, response.status_code, response.get_data(as_text=True))
+            self.assertEqual(40095, response.get_json()["code"])
+
+        db.session.refresh(viewer)
+        db.session.refresh(named_admin)
+        self.assertEqual("viewer", viewer.display_name)
+        self.assertEqual(User.ROLE_ADMIN, named_admin.role)
+        self.assertIsNone(User.query.filter_by(username="guest").first())
+
+        self.assertEqual(200, viewer_client.patch("/api/v1/user/profile", json={"display_name": "Administrator Fan"}).status_code)
+        self.assertEqual(200, admin_client.patch(f"/api/v1/admin/users/{named_admin.id}", json={"display_name": "Admin"}).status_code)
+
     def test_admin_user_enabled_field_accepts_string_false(self):
         app = self.create_enabled_app()
         admin_client = app.test_client()

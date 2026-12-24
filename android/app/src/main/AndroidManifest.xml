@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- 后端会把播放和下载重定向到存储源直链，部分存储源只提供 HTTP。
+         服务器地址仍由 ServerAddress 限制为 HTTPS，登录会话和票据不会走明文。 -->
     <application
         android:name=".CyberApplication"
         android:allowBackup="false"
@@ -15,7 +17,8 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.CyberStream">
+        android:theme="@style/Theme.CyberStream"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

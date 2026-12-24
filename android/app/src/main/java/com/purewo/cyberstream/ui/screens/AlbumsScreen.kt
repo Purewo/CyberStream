@@ -24,12 +24,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +55,7 @@ import com.purewo.cyberstream.ui.Artwork
 import com.purewo.cyberstream.ui.CyberActions
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
+import com.purewo.cyberstream.ui.LocalCanManage
 import com.purewo.cyberstream.ui.LocalWide
 import com.purewo.cyberstream.ui.MessageBox
 import com.purewo.cyberstream.ui.PageHeader
@@ -61,6 +67,7 @@ import com.purewo.cyberstream.ui.theme.skin
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -81,6 +88,7 @@ class AlbumsViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         load()
+        viewModelScope.launch { container.libraryChanges.revision.drop(1).collect { load(refresh = true) } }
     }
 
     fun load(refresh: Boolean = false) {
@@ -110,8 +118,15 @@ class AlbumsViewModel(private val container: AppContainer) : ViewModel() {
 fun AlbumsScreen(actions: CyberActions) {
     val viewModel = containerViewModel { AlbumsViewModel(it) }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val canManage = LocalCanManage.current
+    var creating by rememberSaveable { mutableStateOf(false) }
+    if (creating) {
+        CreateLibraryDialog(onCreated = { creating = false; actions.configureLibrary(it.id) }, onDismiss = { creating = false })
+    }
     Column(Modifier.fillMaxSize()) {
-        PageHeader("专辑")
+        PageHeader("专辑") {
+            if (canManage) IconButton({ creating = true }) { Icon(Icons.Filled.Add, "新建专辑", tint = skin.textPrimary) }
+        }
         PullToRefreshBox(state.refreshing, { viewModel.load(refresh = true) }, Modifier.fillMaxSize()) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = LocalWide.current
@@ -132,7 +147,10 @@ fun AlbumsScreen(actions: CyberActions) {
                         state.error != null -> item("error", FullRow) {
                             MessageBox("专辑加载失败", detail = state.error, action = "重试") { viewModel.load() }
                         }
-                        state.items.isEmpty() -> item("empty", FullRow) { MessageBox("还没有专辑", detail = "可以在网页端创建专辑。") }
+                        state.items.isEmpty() -> item("empty", FullRow) {
+                            if (canManage) MessageBox("还没有专辑", detail = "新建专辑后添加目录或影片。", action = "新建专辑") { creating = true }
+                            else MessageBox("还没有专辑", detail = "专辑由管理员创建。")
+                        }
                     }
                 }
             }

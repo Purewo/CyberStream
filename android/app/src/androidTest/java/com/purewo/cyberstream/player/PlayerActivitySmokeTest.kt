@@ -673,7 +673,7 @@ class PlayerActivitySmokeTest {
     }
 
     @Test
-    fun providerQualityFailureFallsBackToTheOriginalAtTheSamePosition() {
+    fun providerQualityFailureOnlyPromptsAndTheUserCanReturnToTheOriginal() {
         val cloud = JSONObject()
             .put("supported", true)
             .put("provider", "fixture")
@@ -687,7 +687,8 @@ class PlayerActivitySmokeTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         try {
             waitUntilReady(activity)
-            assertEquals(View.VISIBLE, activity.qualityButtonVisibilityForTesting())
+            // 尚未确认有可用档位时不显示入口。
+            assertEquals(View.GONE, activity.qualityButtonVisibilityForTesting())
             instrumentation.runOnMainSync {
                 activity.playerForTesting().pause()
                 activity.playerForTesting().seekTo(9_000L)
@@ -697,15 +698,25 @@ class PlayerActivitySmokeTest {
                     "FHD",
                     "https://127.0.0.1:1/unavailable-quality",
                 )
+                assertEquals(View.VISIBLE, activity.qualityButtonVisibilityForTesting())
                 activity.findViewById<Button>(R.id.quality_button).performClick()
             }
             val items = activity.findViewById<LinearLayout>(R.id.side_panel_items)
             assertEquals("画质面板必须包含原文件与 provider 档位", 2, items.childCount)
             val prepareBefore = activity.prepareCountForTesting()
             instrumentation.runOnMainSync { items.getChildAt(1).performClick() }
+            val deadline = SystemClock.elapsedRealtime() + 15_000L
+            while (SystemClock.elapsedRealtime() < deadline && !activity.playerErrorVisibleForTesting()) Thread.sleep(200L)
+            assertTrue("画质失败后应显示提示", activity.playerErrorVisibleForTesting())
+            assertEquals("画质失败后不能自动切换", "fhd", activity.currentQualityResolutionForTesting())
+            assertEquals(prepareBefore + 1, activity.prepareCountForTesting())
+            instrumentation.runOnMainSync {
+                activity.findViewById<Button>(R.id.player_error_switch).performClick()
+                items.getChildAt(0).performClick()
+            }
             waitForPrepareCount(activity, prepareBefore + 2)
             waitUntilReady(activity)
-            assertNull("provider 流失败后必须回到原文件", activity.currentQualityResolutionForTesting())
+            assertNull("用户选择后回到原文件", activity.currentQualityResolutionForTesting())
             assertEquals("cloud-movie", activity.currentResourceIdForTesting())
             assertTrue("回退原文件时应保留位置", playerPosition(activity) >= 7_000L)
         } finally {

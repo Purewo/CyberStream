@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +58,8 @@ import com.purewo.cyberstream.ui.Capsule
 import com.purewo.cyberstream.ui.CyberActions
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
+import com.purewo.cyberstream.ui.LocalCanManage
+import com.purewo.cyberstream.ui.LocalContainer
 import com.purewo.cyberstream.ui.LocalTopNav
 import com.purewo.cyberstream.ui.LocalWide
 import com.purewo.cyberstream.ui.MessageBox
@@ -71,6 +74,7 @@ import com.purewo.cyberstream.ui.theme.skin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 enum class SortOption(val label: String, val api: String) {
@@ -103,6 +107,7 @@ class LibraryViewModel(
     init {
         loadOptions()
         pager.reload()
+        if (libraryId != null) viewModelScope.launch { container.libraryChanges.revision.drop(1).collect { refresh() } }
     }
 
     fun apply(filter: LibraryFilter) {
@@ -160,6 +165,7 @@ fun LibraryScreen(
     val movies by viewModel.movies.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
     val options by viewModel.options.collectAsStateWithLifecycle()
+    val names by LocalContainer.current.libraryChanges.names.collectAsStateWithLifecycle()
     var sheet by remember { mutableStateOf<FilterKind?>(null) }
 
     val filters: @Composable (Modifier) -> Unit = { modifier ->
@@ -183,10 +189,13 @@ fun LibraryScreen(
 
     Column(Modifier.fillMaxSize()) {
         val floating = LocalTopNav.current
-        PageHeader(title, onBack = if (isTab) null else actions::back) {
+        PageHeader(names[libraryId] ?: title, onBack = if (isTab) null else actions::back) {
             // 横屏高度有限，筛选与标题同排，搜索在悬浮顶栏中。
             if (floating) filters(Modifier)
             else IconButton(actions::search) { Icon(Icons.Filled.Search, "搜索", tint = skin.textPrimary) }
+            if (libraryId != null && LocalCanManage.current) {
+                IconButton({ actions.configureLibrary(libraryId) }) { Icon(Icons.Filled.Settings, "专辑设置", tint = skin.textPrimary) }
+            }
         }
         if (!floating) filters(Modifier.fillMaxWidth().padding(bottom = 10.dp))
         MovieGrid(

@@ -15,6 +15,7 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -64,6 +65,9 @@ class CyberApi(
 
     suspend fun logout(): ApiResult<Unit> = call("POST", "/v1/auth/logout", notifyUnauthorized = false).map { }
 
+    suspend fun changePassword(current: String, next: String): ApiResult<Unit> =
+        call("POST", "/v1/user/password", jsonOf("current_password" to current, "new_password" to next)).map { }
+
     suspend fun playbackTicket(): ApiResult<JSONObject> =
         call("POST", "/v1/auth/playback-ticket", client = probeClient).objectData()
 
@@ -107,6 +111,47 @@ class CyberApi(
             .objectData().map { Parsers.filters(it) }
 
     suspend fun libraries(): ApiResult<List<Library>> = call("GET", "/v1/libraries").arrayData().map(Parsers::libraries)
+
+    // ---- 专辑管理，仅管理员可用
+    suspend fun createLibrary(name: String, description: String): ApiResult<Library> {
+        // slug 必须唯一。加随机后缀，避免与改过名的专辑冲突。
+        val slug = name.trim().lowercase().replace(Regex("\\s+"), "-") + "-" + UUID.randomUUID().toString().take(6)
+        val result = call("POST", "/v1/libraries", jsonOf("name" to name, "slug" to slug, "description" to description))
+        return when (val json = result.objectData()) {
+            is ApiResult.Fail -> json
+            is ApiResult.Ok -> Parsers.libraries(JSONArray().put(json.data)).firstOrNull()?.let { ApiResult.Ok(it) } ?: invalid()
+        }
+    }
+
+    suspend fun libraryConfig(id: String): ApiResult<LibraryConfig> =
+        call("GET", "/v1/libraries/${segment(id)}").objectData().map(LibraryAdminParsers::config)
+
+    suspend fun updateLibrary(id: String, name: String, description: String): ApiResult<Unit> =
+        call("PATCH", "/v1/libraries/${segment(id)}", jsonOf("name" to name, "description" to description)).map { }
+
+    suspend fun deleteLibrary(id: String): ApiResult<Unit> = call("DELETE", "/v1/libraries/${segment(id)}").map { }
+
+    suspend fun bindLibrarySource(id: String, sourceId: String, path: String): ApiResult<Unit> = call(
+        "POST", "/v1/libraries/${segment(id)}/sources", jsonOf("source_id" to sourceId, "root_path" to path),
+    ).map { }
+
+    suspend fun unbindLibrarySource(id: String, bindingId: String): ApiResult<Unit> =
+        call("DELETE", "/v1/libraries/${segment(id)}/sources/${segment(bindingId)}").map { }
+
+    suspend fun scanLibrary(id: String): ApiResult<Unit> =
+        call("POST", "/v1/libraries/${segment(id)}/scan", JSONObject()).map { }
+
+    suspend fun addToLibrary(id: String, movieId: String): ApiResult<Unit> = call(
+        "POST", "/v1/libraries/${segment(id)}/movie-memberships",
+        jsonOf("mode" to "include", "movie_ids" to JSONArray(listOf(movieId))),
+    ).map { }
+
+    suspend fun storageSources(): ApiResult<List<StorageSource>> =
+        call("GET", "/v1/storage/sources").arrayData().map(LibraryAdminParsers::sources)
+
+    suspend fun folders(sourceId: String, path: String): ApiResult<List<StorageFolder>> = call(
+        "GET", "/v1/storage/sources/${segment(sourceId)}/browse", query = listOf("path" to path, "dirs_only" to "true"),
+    ).objectData().map(LibraryAdminParsers::folders)
 
     suspend fun detail(movieId: String): ApiResult<Movie> {
         val urls = urls

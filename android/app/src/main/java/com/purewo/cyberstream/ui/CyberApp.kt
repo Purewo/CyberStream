@@ -88,11 +88,18 @@ import com.purewo.cyberstream.ui.screens.LoginScreen
 import com.purewo.cyberstream.ui.screens.MineScreen
 import com.purewo.cyberstream.ui.screens.SearchScreen
 import com.purewo.cyberstream.ui.screens.VaultScreen
+import com.purewo.cyberstream.ui.screens.SkinScreen
+import com.purewo.cyberstream.ui.screens.PasswordScreen
+import com.purewo.cyberstream.ui.screens.LibraryConfigScreen
+import com.purewo.cyberstream.ui.screens.FolderPickerScreen
 import com.purewo.cyberstream.ui.theme.CyberSkins
 import com.purewo.cyberstream.ui.theme.CyberTheme
 import com.purewo.cyberstream.ui.theme.skin
 
 val LocalContainer = staticCompositionLocalOf<AppContainer> { error("AppContainer missing") }
+
+/** 当前账号能否管理专辑。后端同样会校验，这里只决定是否显示入口。 */
+val LocalCanManage = staticCompositionLocalOf { false }
 
 @Composable
 inline fun <reified VM : ViewModel> containerViewModel(crossinline create: (AppContainer) -> VM): VM {
@@ -124,6 +131,16 @@ class CyberActions(
     fun history() = nav.navigate("history") { launchSingleTop = true }
     fun downloads() = nav.navigate("downloads") { launchSingleTop = true }
     fun vault() = nav.navigate("vault") { launchSingleTop = true }
+    fun skins() = nav.navigate("skins") { launchSingleTop = true }
+    fun password() = nav.navigate("password") { launchSingleTop = true }
+    fun configureLibrary(id: String) = nav.navigate("library-config/${Uri.encode(id)}") { launchSingleTop = true }
+    fun pickLibraryFolder(id: String) = nav.navigate("library-folder/${Uri.encode(id)}") { launchSingleTop = true }
+
+    /** 专辑删除后回到专辑列表，跳过已失效的专辑页面。 */
+    fun albums() {
+        if (!nav.popBackStack("albums", inclusive = false)) selectTab("albums")
+    }
+
     fun browse(title: String, libraryId: String? = null, genre: String? = null) = nav.navigate(
         "browse?title=${Uri.encode(title)}&library=${Uri.encode(libraryId.orEmpty())}&genre=${Uri.encode(genre.orEmpty())}",
     )
@@ -175,7 +192,9 @@ fun CyberApp(container: AppContainer, app: AppViewModel, playback: PlaybackViewM
                         Gate.Checking -> LoadingBox(Modifier.fillMaxSize())
                         is Gate.Failed -> SafePage { OfflineScreens(container, app, playback, state.message, settings.apiBase) }
                         Gate.Login -> SafePage { LoginScreen(app, settings.apiBase) }
-                        is Gate.Ready -> key(state.sessionKey) { MainScreens(container, app, playback, state) }
+                        is Gate.Ready -> key(state.sessionKey) {
+                            CompositionLocalProvider(LocalCanManage provides state.auth.canManage) { MainScreens(container, app, playback, state) }
+                        }
                     }
                 }
                 val preparing by playback.preparing.collectAsStateWithLifecycle()
@@ -230,6 +249,10 @@ private fun MainScreens(container: AppContainer, app: AppViewModel, playback: Pl
             composable("history") { SafePage { HistoryScreen(actions) } }
             composable("downloads") { SafePage { DownloadsScreen(playback, actions::back) } }
             composable("vault") { SafePage { VaultScreen(actions) } }
+            composable("skins") { SafePage { SkinScreen(actions, app) } }
+            composable("password") { SafePage { PasswordScreen(actions) } }
+            composable("library-config/{id}") { SafePage { LibraryConfigScreen(actions, it.arguments?.getString("id").orEmpty()) } }
+            composable("library-folder/{id}") { SafePage { FolderPickerScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable(
                 "browse?title={title}&library={library}&genre={genre}",
                 listOf("title", "library", "genre").map { navArgument(it) { defaultValue = "" } },
@@ -253,6 +276,8 @@ private fun MainScreens(container: AppContainer, app: AppViewModel, playback: Pl
             TopNav(
                 route,
                 section = when {
+                    route?.startsWith("library-") == true -> "albums"
+                    route == "skins" || route == "password" -> "mine"
                     route?.startsWith("browse") != true -> route
                     current.arguments?.getString("library").isNullOrEmpty() -> "library"
                     else -> "albums"

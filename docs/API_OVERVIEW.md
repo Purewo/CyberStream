@@ -53,6 +53,8 @@ X-Cyber-API-Token: <token>
 - `GET /api/v1/admin/users/<id>/visibility-preview`
 - `GET /api/v1/admin/audit-logs`
 
+非管理员的 `username` 和 `display_name` 不能为 `admin`（忽略大小写、首尾空格和全角差异），否则返回 `400 / 40095`。将用户名为 `admin` 的管理员降级为普通用户同样会被拒绝。
+
 ## 1. 健康检查
 
 ### `GET /`

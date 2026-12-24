@@ -171,6 +171,21 @@
                 android:textColor="#BFFFFFFF"
                 android:textSize="14sp" />
 
+            <Button
+                android:id="@+id/player_error_switch"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="20dp"
+                android:background="@drawable/player_quality_chip"
+                android:backgroundTint="@null"
+                android:fontFamily="sans-serif-medium"
+                android:stateListAnimator="@null"
+                android:text="切换画质"
+                android:textAllCaps="false"
+                android:textColor="#FF5BE7FF"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="48dp"

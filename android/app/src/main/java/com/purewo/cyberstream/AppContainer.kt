@@ -7,6 +7,7 @@ import android.os.StatFs
 import com.purewo.cyberstream.data.AppSettings
 import com.purewo.cyberstream.data.CyberApi
 import com.purewo.cyberstream.data.HistoryRepository
+import com.purewo.cyberstream.data.LibraryChanges
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.MoviePreviews
 import com.purewo.cyberstream.data.PersistentCookieJar
@@ -64,6 +65,7 @@ class AppContainer(context: Context, configureHttp: OkHttpClient.Builder.() -> U
         )
     }.also { it.start(scope, PlaybackProgressBus.events) }
 
+    val libraryChanges = LibraryChanges()
     private val previews = MoviePreviews()
 
     private val appContext = context.applicationContext
@@ -111,6 +113,7 @@ class AppContainer(context: Context, configureHttp: OkHttpClient.Builder.() -> U
         tickets.invalidate()
         history.reset()
         previews.clear()
+        libraryChanges.clear()
     }
 }
 

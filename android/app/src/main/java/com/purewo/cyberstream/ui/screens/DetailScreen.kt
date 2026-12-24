@@ -106,6 +106,7 @@ import com.purewo.cyberstream.ui.DownloadSummary
 import com.purewo.cyberstream.ui.EpisodeRow
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
+import com.purewo.cyberstream.ui.LocalCanManage
 import com.purewo.cyberstream.ui.LocalContainer
 import com.purewo.cyberstream.ui.LocalTopNav
 import com.purewo.cyberstream.ui.LocalWide
@@ -273,6 +274,8 @@ fun DetailScreen(actions: CyberActions, playback: PlaybackViewModel, movieId: St
     LaunchedEffect(revision) { viewModel.sync(revision) }
     LaunchedEffect(Unit) { viewModel.refreshFavorite() }
     var showSubtitles by rememberSaveable { mutableStateOf(false) }
+    var addingToLibrary by rememberSaveable { mutableStateOf(false) }
+    val onAddToLibrary = { addingToLibrary = true }.takeIf { LocalCanManage.current }
 
     val movie = state.movie
     Box(Modifier.fillMaxSize()) {
@@ -282,8 +285,9 @@ fun DetailScreen(actions: CyberActions, playback: PlaybackViewModel, movieId: St
         } else {
             DetailContent(
                 movie, state, history.items, actions, viewModel,
-                onSubtitles = { viewModel.loadSubtitles(it.id); showSubtitles = true },
+                onSubtitles = { viewModel.loadSubtitles(it.id); showSubtitles = true }, onAddToLibrary = onAddToLibrary,
             )
+            if (addingToLibrary) AddToLibraryDialog(movie) { addingToLibrary = false }
         }
         if (!LocalTopNav.current) {
             BackButton(
@@ -303,6 +307,8 @@ private fun DetailContent(
     actions: CyberActions,
     viewModel: DetailViewModel,
     onSubtitles: (Resource) -> Unit,
+    /** 普通用户为 null，不显示入口。 */
+    onAddToLibrary: (() -> Unit)?,
 ) {
     val catalog = state.catalog
     val group = catalog?.seasons?.firstOrNull { it.season == state.season }
@@ -378,6 +384,7 @@ private fun DetailContent(
                 ToolItem("字幕", icon(R.drawable.ic_subtitles), Modifier.weight(1f), enabled = target != null) {
                     target?.let(onSubtitles)
                 }
+                onAddToLibrary?.let { ToolItem("加入专辑", icon(R.drawable.ic_album), Modifier.weight(1f), onClick = it) }
             }
             summary.pending?.let { DownloadStrip(it, Modifier.padding(top = 4.dp, bottom = 4.dp)) }
         }
@@ -391,7 +398,7 @@ private fun DetailContent(
                     playable = target != null, downloadable = downloadable.isNotEmpty(), summary = summary, state = state,
                     onPlay = onPlayMain, onRestart = { first?.let { play(it, 0.0, false) } },
                     onFavorite = viewModel::toggleFavorite, onUnlock = actions::vault, onDownload = onDownload,
-                    onSubtitles = { target?.let(onSubtitles) },
+                    onSubtitles = { target?.let(onSubtitles) }, onAddToLibrary = onAddToLibrary,
                 )
             },
         ) { row, isEpisode -> EpisodeItem(row, isEpisode, history, resume?.resource?.id, downloads, Modifier, play) }
@@ -656,6 +663,7 @@ private fun WideActions(
     onUnlock: () -> Unit,
     onDownload: () -> Unit,
     onSubtitles: () -> Unit,
+    onAddToLibrary: (() -> Unit)?,
 ) {
     BoxWithConstraints(Modifier.padding(top = 14.dp)) {
         // 窄屏收紧内边距并省略集数，让五个按钮仍排在一行。
@@ -700,6 +708,7 @@ private fun WideActions(
                     enabled = downloadable, caption = summary.label.takeIf { summary.highlighted && !summary.local }, onClick = onDownload,
                 )
                 SquareButton(icon(R.drawable.ic_subtitles), "字幕", enabled = playable, onClick = onSubtitles)
+                onAddToLibrary?.let { SquareButton(icon(R.drawable.ic_album), "加入专辑", onClick = it) }
             }
             val strip = Modifier.widthIn(max = 420.dp).padding(top = 10.dp)
             resume?.let { ProgressLine(it.fraction, strip.testTag("wide-progress")) }

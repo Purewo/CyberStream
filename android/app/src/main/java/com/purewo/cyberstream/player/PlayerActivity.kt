@@ -233,7 +233,6 @@ class PlayerActivity : AppCompatActivity() {
         val successful: Boolean get() = status in 200..299 && bytes != null && bytes.isNotEmpty()
     }
 
-    private class PlaybackAuthException : Exception()
 
     private enum class SleepAction {
         PAUSE,
@@ -369,6 +368,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var adjustmentGestureProgress: ProgressBar
     private lateinit var playerErrorOverlay: View
     private lateinit var playerErrorMessage: TextView
+    private lateinit var playerErrorSwitch: Button
     private lateinit var audioManager: AudioManager
     private lateinit var session: JSONObject
     private lateinit var sessionId: String
@@ -397,9 +397,10 @@ class PlayerActivity : AppCompatActivity() {
     /** 当前在线原文件的多线程预读，本地、云端画质和关闭开关时为 null。 */
     private var prefetcher: StreamPrefetcher? = null
     private var currentQuality: CloudQuality? = null
-    private var qualityFallbackInProgress = false
     private val qualityCache = mutableMapOf<String, List<CloudQuality>>()
     private val qualityRequests = mutableSetOf<String>()
+    /** 网盘查询画质可能很慢，不与字幕等请求共用线程。 */
+    private val qualityExecutor = Executors.newSingleThreadExecutor()
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private var didFinish = false
     private var hasEnteredPictureInPicture = false
@@ -627,8 +628,6 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
                     handlePlaybackEnded()
-                } else if (playbackState == Player.STATE_READY) {
-                    qualityFallbackInProgress = false
                 }
             }
 
@@ -660,39 +659,10 @@ class PlayerActivity : AppCompatActivity() {
                     closePlayer()
                     return
                 }
-                val failedQuality = currentQuality
-                val resource = currentResource
-                if (failedQuality != null && resource != null && !qualityFallbackInProgress) {
-                    val positionMs = player.currentPosition.coerceAtLeast(0L)
-                    val shouldPlay = player.playWhenReady
-                    currentQuality = null
-                    qualityFallbackInProgress = true
-                    Toast.makeText(
-                        this@PlayerActivity,
-                        "${failedQuality.label} 播放失败，已回到原文件",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    loadResource(
-                        resource,
-                        positionMs,
-                        shouldPlay = shouldPlay,
-                        selectedQuality = null,
-                        resetTrackSelection = false,
-                    )
-                    return
-                }
-                // 本地文件读取失败时改用同一片源的在线地址。
-                if (
-                    playingLocal && resource != null && !resource.optBoolean("localOnly") &&
-                    error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED until PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
-                ) {
-                    Toast.makeText(this@PlayerActivity, "本地文件无法读取，改为在线播放", Toast.LENGTH_LONG).show()
-                    loadResource(resource, player.currentPosition.coerceAtLeast(0L), shouldPlay = true, useLocal = false)
-                    return
-                }
+                // 播放失败时只提示，换画质或改用在线播放都由用户决定。
                 Toast.makeText(
                     this@PlayerActivity,
-                    "原始文件本机解码失败：${error.errorCodeName}",
+                    "${playbackFailureTitle(error)}：${error.errorCodeName}",
                     Toast.LENGTH_LONG,
                 ).show()
                 showPlayerError(error)
@@ -994,6 +964,7 @@ class PlayerActivity : AppCompatActivity() {
         adjustmentGestureProgress = surface.findViewById(R.id.adjustment_gesture_progress)
         playerErrorOverlay = surface.findViewById(R.id.player_error_overlay)
         playerErrorMessage = surface.findViewById(R.id.player_error_message)
+        playerErrorSwitch = surface.findViewById(R.id.player_error_switch)
         previousEpisodeButton = surface.findViewById(R.id.previous_episode_button)
         nextEpisodeButton = surface.findViewById(R.id.next_episode_button)
         portraitEpisodeGrid = surface.findViewById(R.id.portrait_episode_grid)
@@ -1068,17 +1039,56 @@ class PlayerActivity : AppCompatActivity() {
         unlockScreen(showControls = false)
         player.playWhenReady = false
         playerErrorMessage.text = when {
+            playingLocal && isSourceError(error) ->
+                "本地文件无法读取。可以重试，或改用在线播放。"
+            currentQuality != null ->
+                "${currentQuality?.label} 画质播放失败。可以重试，或切换到原文件和其他画质。"
             error.errorCodeName.contains("DECODING", ignoreCase = true) ->
                 "当前设备无法稳定解码这个视频规格。可以重试一次；如果仍失败，请退出并选择兼容的片源。"
             error.errorCodeName.contains("NETWORK", ignoreCase = true) ||
                 error.errorCodeName.contains("TIMEOUT", ignoreCase = true) ->
                 "媒体连接失败。请检查网络后重试，播放进度会保留。"
+            isSourceError(error) -> {
+                val status = findHttpStatusCode(error)?.let { "HTTP $it" } ?: error.errorCodeName
+                "无法从挂载点读取这个文件（$status）。请检查挂载点是否可用，或退出后选择其他片源。"
+            }
             else ->
                 "播放器遇到错误（${error.errorCodeName}）。可以重试，或退出后选择其他片源。"
         }
         playerErrorOverlay.visibility = View.VISIBLE
         playerErrorOverlay.bringToFront()
+        updateErrorSwitchButton()
         setLockButtonShown(false)
+    }
+
+    /** 有其他播放方式时，在错误提示中提供手动切换的按钮。 */
+    private fun updateErrorSwitchButton() {
+        val resource = currentResource
+        val online = playingLocal && resource != null && !resource.optBoolean("localOnly")
+        val quality = !playingLocal && qualityButton.visibility == View.VISIBLE
+        playerErrorSwitch.visibility = if (online || quality) View.VISIBLE else View.GONE
+        playerErrorSwitch.text = if (online) "改用在线播放" else "切换画质"
+        playerErrorSwitch.setOnClickListener {
+            if (online && resource != null) {
+                loadResource(resource, player.currentPosition.coerceAtLeast(0L), shouldPlay = true, useLocal = false)
+            } else {
+                // 错误提示在最上层，画质面板要盖在它上面。
+                sidePanelScrim.bringToFront()
+                sidePanel.bringToFront()
+                showQualityPanel()
+            }
+        }
+    }
+
+    /** 读取阶段的错误，与设备的解码能力无关。 */
+    private fun isSourceError(error: PlaybackException) =
+        error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED until PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+
+    private fun playbackFailureTitle(error: PlaybackException) = when {
+        isSourceError(error) -> "片源读取失败"
+        error.errorCodeName.contains("DECOD", ignoreCase = true) ->
+            if (currentQuality == null) "原始文件本机解码失败" else "${currentQuality?.label} 解码失败"
+        else -> "播放失败"
     }
 
     private fun dismissSidePanelImmediatelyIfBound() {
@@ -1093,15 +1103,18 @@ class PlayerActivity : AppCompatActivity() {
         sourceButton.visibility = if (!isPortraitLayout && isSeries) View.VISIBLE else View.GONE
         previousEpisodeButton?.visibility = if (isSeries) View.VISIBLE else View.GONE
         nextEpisodeButton?.visibility = if (isSeries) View.VISIBLE else View.GONE
-        val hasCloudQuality = resource?.optBoolean("localOnly") == false &&
-            resource.optJSONObject("cloudTranscode")?.optBoolean("supported", false) == true
+        // 确认有可用档位后才显示，避免点开后是空列表。
+        val hasCloudQuality = resource != null && supportsCloudQuality(resource) &&
+            qualityCache[resource.optString("id")].orEmpty().isNotEmpty()
         // 只有一个播放源时没有可切换的内容。
         playSourceButton.visibility =
             if (playSources(currentPeers(), resource?.optString("id"), playingLocal, ::hasLocalCopy).size > 1) View.VISIBLE else View.GONE
         playSourceButton.text = if (playingLocal) "本地" else "片源"
         playSourceButton.contentDescription = if (playingLocal) "切换播放源，当前播放本地文件" else "切换播放源，当前在线播放"
         qualityButton.visibility = if (hasCloudQuality) View.VISIBLE else View.GONE
-        qualityButton.text = currentQuality?.label ?: "画质"
+        qualityButton.text = currentQuality?.label ?: "原画"
+        qualityButton.contentDescription = "切换画质，当前${currentQuality?.label ?: "原文件"}"
+        if (playerErrorOverlay.visibility == View.VISIBLE) updateErrorSwitchButton()
         orientationButton.contentDescription = if (isPortraitLayout) "进入全屏" else "退出全屏"
         portraitEpisodeSection?.visibility = if (isSeries) View.VISIBLE else View.GONE
         portraitMovieSection?.visibility = if (isSeries) View.GONE else View.VISIBLE
@@ -2034,6 +2047,7 @@ class PlayerActivity : AppCompatActivity() {
             subtitles?.length()?.let { it > 0 } == true ||
                 resource.optJSONObject("onlineSubtitles") != null
         refreshPlayerChrome()
+        if (!playingLocal && supportsCloudQuality(resource)) loadCloudQualities(resource)
     }
 
     private fun hasLocalCopy(resource: JSONObject): Boolean {
@@ -3244,55 +3258,32 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun showQualityPanel() {
         val resource = currentResource ?: return
-        val resourceId = resource.optString("id")
-        val cloud = resource.optJSONObject("cloudTranscode")
-        if (resourceId.isBlank() || cloud?.optBoolean("supported", false) != true) return
-        activePanelKind = "quality"
-        qualityCache[resourceId]?.let {
-            renderQualityPanel(resource, it)
-            return
-        }
+        renderQualityPanel(resource, qualityCache[resource.optString("id")] ?: return)
+    }
 
-        sidePanelTitle.text = "画质"
-        sidePanelItems.removeAllViews()
-        addPanelMessage("正在获取可用画质…", "原文件始终是默认播放路径")
-        if (!sidePanelOpen) openSidePanel()
-        if (!qualityRequests.add(resourceId)) return
+    private fun supportsCloudQuality(resource: JSONObject) =
+        resource.optString("id").isNotBlank() && !resource.optBoolean("localOnly") &&
+            resource.optJSONObject("cloudTranscode")?.optBoolean("supported", false) == true
 
-        networkExecutor.execute {
-            try {
-                val qualities = fetchCloudQualities(resource, cloud)
-                handler.post {
-                    qualityRequests.remove(resourceId)
-                    qualityCache[resourceId] = qualities
-                    if (
-                        !didFinish &&
-                        currentResource?.optString("id") == resourceId &&
-                        sidePanelOpen &&
-                        activePanelKind == "quality"
-                    ) {
-                        renderQualityPanel(resource, qualities)
-                    }
-                }
-            } catch (_: PlaybackAuthException) {
-                handler.post {
-                    qualityRequests.remove(resourceId)
-                    authExpired = true
-                    closePlayer()
-                }
-            } catch (error: Throwable) {
-                Log.w(LOG_TAG, "Unable to load provider qualities", error)
-                handler.post {
-                    qualityRequests.remove(resourceId)
-                    if (
-                        currentResource?.optString("id") == resourceId &&
-                        sidePanelOpen &&
-                        activePanelKind == "quality"
-                    ) {
-                        sidePanelItems.removeAllViews()
-                        addPanelMessage("暂时无法获取云端画质", "仍可继续播放原文件")
-                    }
-                }
+    /** 查询片源实际可用的云端画质，只用于显示切换入口，不影响当前播放。 */
+    private fun loadCloudQualities(resource: JSONObject) {
+        val id = resource.optString("id")
+        val cloud = resource.optJSONObject("cloudTranscode") ?: return
+        if (id in qualityCache || !qualityRequests.add(id)) return
+        qualityExecutor.execute {
+            val qualities = try {
+                fetchCloudQualities(resource, cloud)
+            } catch (error: Exception) {
+                // 异常信息可能包含带票据的地址，只记录类型。
+                Log.w(LOG_TAG, "Unable to load provider qualities: ${error.javaClass.simpleName}")
+                null
+            }
+            handler.post {
+                qualityRequests.remove(id)
+                if (didFinish) return@post
+                // 失败不缓存，下次加载片源时重新查询。
+                if (qualities != null) qualityCache[id] = qualities
+                if (currentResource?.optString("id") == id) refreshPlayerChrome()
             }
         }
     }
@@ -3312,7 +3303,6 @@ class PlayerActivity : AppCompatActivity() {
         }
         try {
             val responseCode = connection.responseCode
-            if (responseCode == 401) throw PlaybackAuthException()
             if (responseCode !in 200..299) error("HTTP $responseCode")
             val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(body)
@@ -3361,7 +3351,7 @@ class PlayerActivity : AppCompatActivity() {
                 enabled = !directSelected,
                 action = {
                     val position = player.currentPosition.coerceAtLeast(0L)
-                    val shouldPlay = player.playWhenReady
+                    val shouldPlay = player.playWhenReady || player.playerError != null
                     loadResource(
                         resource,
                         position,
@@ -3387,7 +3377,7 @@ class PlayerActivity : AppCompatActivity() {
                     enabled = !selected,
                     action = {
                         val position = player.currentPosition.coerceAtLeast(0L)
-                        val shouldPlay = player.playWhenReady
+                        val shouldPlay = player.playWhenReady || player.playerError != null
                         loadResource(
                             resource,
                             position,
@@ -4380,6 +4370,7 @@ class PlayerActivity : AppCompatActivity() {
                 isDefault = false,
             ),
         )
+        refreshPlayerChrome()
     }
 
     fun currentQualityResolutionForTesting(): String? = currentQuality?.resolution
@@ -4493,6 +4484,7 @@ class PlayerActivity : AppCompatActivity() {
         detachControls()
         handler.removeCallbacksAndMessages(null)
         networkExecutor.shutdownNow()
+        qualityExecutor.shutdownNow()
         previewSubtitleFile?.delete()
         previewSubtitleFile = null
         if (::mediaSession.isInitialized) mediaSession.release()

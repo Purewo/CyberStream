@@ -49,6 +49,57 @@ class CyberApiTest {
     }
 
     @Test
+    fun changesPasswordAndReportsAWrongOne() = runBlocking {
+        data("null")
+        ok(api.changePassword("old-secret", "new-secret"))
+        val request = server.takeRequest()
+        assertEquals("POST /api/v1/user/password", "${request.method} ${request.path}")
+        val body = JSONObject(request.body.readUtf8())
+        assertEquals("old-secret", body.getString("current_password"))
+        assertEquals("new-secret", body.getString("new_password"))
+
+        reply("""{"code":40330,"msg":"Current password is incorrect"}""", 403)
+        assertEquals(40330, fail(api.changePassword("bad", "new-secret")).code)
+        assertEquals(0, unauthorized)
+    }
+
+    @Test
+    fun managesLibrariesAndTheirFolders() = runBlocking {
+        reply("""{"code":200,"msg":"ok","data":{"id":5,"name":"Kids TV"}}""", 201)
+        assertEquals("5", ok(api.createLibrary("Kids TV", "")).id)
+        val created = JSONObject(server.takeRequest().body.readUtf8())
+        assertTrue(created.getString("slug").matches(Regex("kids-tv-[0-9a-f]{6}")))
+
+        data("""{"id":5,"name":"Kids TV","description":null,"sources":[{"id":9,"source_id":2,"root_path":"动画/国产","source":{"name":"NAS"}},
+            {"id":10,"source_id":3,"root_path":"/"}]}""")
+        assertEquals(
+            listOf(LibraryBinding("9", "NAS", "/动画/国产"), LibraryBinding("10", "挂载点 3", "/")),
+            ok(api.libraryConfig("5")).bindings,
+        )
+        server.takeRequest()
+
+        data("""{"current_path":"/a","items":[{"name":"b c","path":"/a/b c","type":"dir"},{"name":"x.mkv","path":"/a/x.mkv","type":"file"}]}""")
+        assertEquals(listOf(StorageFolder("b c", "/a/b c")), ok(api.folders("2", "/a")))
+        val browse = requireNotNull(server.takeRequest().requestUrl)
+        assertEquals("/a", browse.queryParameter("path"))
+        assertEquals("true", browse.queryParameter("dirs_only"))
+
+        reply("""{"code":40011,"msg":"exists"}""", 400)
+        assertEquals("这个目录已经添加过了", fail(api.bindLibrarySource("5", "2", "/a")).describeLibrary("失败"))
+        assertEquals("/a", JSONObject(server.takeRequest().body.readUtf8()).getString("root_path"))
+
+        reply("""{"code":200,"msg":"ok","data":{}}""", 202)
+        ok(api.scanLibrary("5"))
+        assertEquals("POST /api/v1/libraries/5/scan", server.takeRequest().run { "$method $path" })
+
+        data("{}")
+        ok(api.addToLibrary("5", "m1"))
+        val membership = JSONObject(server.takeRequest().body.readUtf8())
+        assertEquals("include", membership.getString("mode"))
+        assertEquals("""["m1"]""", membership.getJSONArray("movie_ids").toString())
+    }
+
+    @Test
     fun incompleteAuthStatusDoesNotOpenTheGate() = runBlocking {
         data("""{"authenticated":true}""")
         assertTrue(api.authStatus() is ApiResult.Fail)

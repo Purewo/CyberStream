@@ -12,6 +12,9 @@ data class AuthStatus(
     val displayName: String?,
 ) {
     val needsLogin get() = userManagementEnabled && !authenticated
+
+    /** 未启用用户管理的服务器不区分角色。 */
+    val canManage get() = role == "admin" || !userManagementEnabled
 }
 
 data class UserData(

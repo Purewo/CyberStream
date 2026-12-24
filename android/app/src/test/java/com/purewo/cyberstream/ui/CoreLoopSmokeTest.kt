@@ -84,6 +84,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowStatFs
+import okio.Buffer
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performScrollTo
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -110,6 +113,8 @@ class CoreLoopSmokeTest {
 
     private val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
     @Volatile private var signedIn = false
+    @Volatile private var role = "user"
+    @Volatile private var bound = false
     @Volatile private var watched = true
     @Volatile private var online = true
     @Volatile private var unlocked = false
@@ -135,6 +140,12 @@ class CoreLoopSmokeTest {
         } else {
             if (path == "/v1/auth/login") signedIn = true
             if (path.startsWith("/v1/user/favorites/") && request.method != "GET") favorite = request.method == "POST"
+            if (path == "/v1/user/password" && "wrong" in requireNotNull(request.body).let { Buffer().also(it::writeTo).readUtf8() }) {
+                return@Interceptor builder.code(403)
+                    .body("""{"code":40330,"msg":"Current password is incorrect","data":null}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            if (request.method == "POST" && path == "/v1/libraries/lib/sources") bound = true
             builder.body("""{"code":200,"msg":"ok","data":${data(path)}}""".toResponseBody("application/json".toMediaType())).build()
         }
     }
@@ -170,7 +181,7 @@ class CoreLoopSmokeTest {
             "audio_summary_label":"Dolby TrueHD 7.1 Atmos","extra_tags":["x265","IMAX"]}"""
         return when {
             path.startsWith("/v1/auth/me") || path == "/v1/auth/login" ->
-                """{"user_management_enabled":true,"authenticated":$signedIn,"role":"user","user":{"id":1,"username":"neo"}}"""
+                """{"user_management_enabled":true,"authenticated":$signedIn,"role":"$role","user":{"id":1,"username":"neo"}}"""
             path == "/v1/auth/playback-ticket" -> """{"ticket":"test-ticket","ttl":3600}"""
             path == "/v1/homepage" ->
                 """{"hero":{"movie":${movie("m0", "夜航星", "4K")}},"sections":[{"key":"a","title":"科幻","genre":"科幻","items":[$list]}]}"""
@@ -191,6 +202,13 @@ class CoreLoopSmokeTest {
             path == "/v1/user/vault/status" -> """{"configured":true,"unlocked":$unlocked,"locked":false}"""
             path.startsWith("/v1/user/favorites/") -> """{"is_favorite":$favorite}"""
             path == "/v1/libraries" -> """[{"id":"lib","name":"周末片单","movie_count":7}]"""
+            path == "/v1/libraries/lib" -> {
+                val source = """{"id":"b1","source_id":2,"root_path":"/动画","source":{"name":"家里的 NAS"}}""".takeIf { bound }.orEmpty()
+                """{"id":"lib","name":"周末片单","description":"","sources":[$source]}"""
+            }
+            path == "/v1/libraries/lib/sources" || path == "/v1/libraries/lib/scan" -> "{}"
+            path == "/v1/storage/sources" && role == "admin" -> """[{"id":2,"name":"家里的 NAS","type":"webdav","display_name":"WebDAV"}]"""
+            path == "/v1/storage/sources/2/browse" -> """{"current_path":"/","items":[{"name":"动画","path":"/动画","type":"dir"}]}"""
             path.startsWith("/v1/storage") -> "[]"
             path == "/v1/movies" || path.endsWith("/lib/movies") -> """{"items":[$list],"pagination":{"current_page":1,"total_pages":1}}"""
             else -> movie(
@@ -492,7 +510,7 @@ class CoreLoopSmokeTest {
         navIcon("我的").performClick()
         val history = awaitText("观看历史").assertIsDisplayed().bounds()
         screenshot("$prefix-mine")
-        val skins = compose.onNodeWithText("皮肤").assertIsDisplayed().bounds()
+        val skins = compose.onNodeWithText("外观").assertIsDisplayed().bounds()
         assertTrue(history.right < root.width / 2 && skins.left >= root.width / 2)
         listOf("下载管理", "收藏与保险库").forEach { assertTrue(compose.onNodeWithText(it).bounds().right < root.width / 2) }
         assertTrue(compose.onNodeWithText("连接与关于").bounds().left >= root.width / 2)
@@ -774,9 +792,16 @@ class CoreLoopSmokeTest {
         screenshot("6-albums")
 
         tab("我的")
+        // 皮肤在二级页选择，“我的”只显示当前皮肤名称。
+        awaitText(CyberSkins.byId(container.settings.state.value.skinId).name).assertIsDisplayed()
+        compose.onNodeWithText("影院琥珀").assertDoesNotExist()
+        compose.onNodeWithText("皮肤").performClick()
         awaitText("影院琥珀").performClick()
         compose.waitUntil(15_000) { container.settings.state.value.skinId == CyberSkins.Amber.id }
         compose.onNodeWithContentDescription("当前皮肤", useUnmergedTree = true).assertExists()
+        screenshot("7-skins-amber")
+        compose.onNodeWithContentDescription("返回").performClick()
+        awaitText("影院琥珀")
         screenshot("7-mine-amber")
         awaitText("下载管理").performClick()
         awaitText("还没有下载").assertIsDisplayed()
@@ -805,5 +830,86 @@ class CoreLoopSmokeTest {
         compose.onNode(hasContentDescription("删除《夜航星》的记录") and hasClickAction()).performClick()
         awaitText("还没有观看记录")
         assertTrue(requests.any { it == "DELETE /v1/user/history/e2" })
+    }
+
+    @Test
+    fun passwordCanBeChangedFromMine() {
+        openHome()
+        tab("我的")
+        awaitText("修改密码").performClick()
+        val fields = { compose.onAllNodes(hasSetTextAction()) }
+        compose.waitUntil(15_000) { fields().fetchSemanticsNodes().size == 3 }
+        fun fill(vararg values: String) = values.forEachIndexed { index, value -> fields()[index].performTextReplacement(value) }
+        fun submit() = compose.onNodeWithText("确认修改").performClick()
+
+        fill("wrong-one", "short", "short")
+        submit()
+        awaitText("新密码至少 8 位")
+        fill("wrong-one", "new-secret", "new-secreT")
+        submit()
+        awaitText("两次输入的新密码不一致")
+        assertTrue(requests.none { "/user/password" in it })
+        fill("wrong-one", "new-secret", "new-secret")
+        submit()
+        awaitText("当前密码不正确")
+        screenshot("password")
+        fill("old-secret", "new-secret", "new-secret")
+        submit()
+        awaitText("观看历史")
+        assertEquals(2, requests.count { it == "POST /v1/user/password" })
+    }
+
+    @Test
+    fun onlyAdministratorsSeeAlbumManagement() {
+        openHome()
+        tab("专辑")
+        awaitText("周末片单").performClick()
+        compose.onNodeWithContentDescription("返回").assertIsDisplayed()
+        compose.onNodeWithContentDescription("专辑设置").assertDoesNotExist()
+        compose.onNodeWithContentDescription("返回").performClick()
+        awaitText("周末片单")
+        compose.onNodeWithContentDescription("新建专辑").assertDoesNotExist()
+    }
+
+    @Test
+    fun administratorBindsAFolderScansAndDeletesAnAlbum() {
+        role = "admin"
+        openHome()
+        tab("专辑")
+        awaitText("周末片单")
+        compose.onNodeWithContentDescription("新建专辑").assertIsDisplayed()
+        compose.onNodeWithText("周末片单").performClick()
+        compose.onNodeWithContentDescription("专辑设置").performClick()
+        awaitText("添加目录").performClick()
+        awaitText("家里的 NAS").performClick()
+        awaitText("动画").performClick()
+        awaitText("当前目录：/动画")
+        awaitRequest { it.startsWith("GET /v1/storage/sources/2/browse") && "%E5%8A%A8%E7%94%BB" in it }
+        screenshot("album-folder")
+        compose.onNodeWithText("选择当前目录").performClick()
+        awaitRequest { it == "POST /v1/libraries/lib/sources" }
+        // 目录绑定后不会自动扫描，由用户决定。
+        awaitText("扫描新影片").assertIsDisplayed()
+        awaitText("/动画").assertIsDisplayed()
+        screenshot("album-config")
+        assertTrue(requests.none { it.endsWith("/scan") })
+        compose.onNodeWithText("扫描新影片").performClick()
+        awaitRequest { it == "POST /v1/libraries/lib/scan" }
+
+        compose.onNodeWithText("删除专辑").performScrollTo().performClick()
+        awaitText("只删除专辑本身", substring = true)
+        assertTrue(requests.none { it.startsWith("DELETE") })
+        compose.onNodeWithText("删除").performClick()
+        awaitRequest { it == "DELETE /v1/libraries/lib" }
+        awaitText("周末片单").assertIsDisplayed()
+    }
+
+    @Test
+    fun administratorAddsAMovieToAnAlbum() {
+        role = "admin"
+        openDetail()
+        awaitText("加入专辑").performClick()
+        awaitText("周末片单").performClick()
+        awaitRequest { it == "POST /v1/libraries/lib/movie-memberships" }
     }
 }
