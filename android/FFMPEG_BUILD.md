@@ -55,6 +55,18 @@ Reference SHA-256 from the original toolchain build:
 
 Builds without the local AAR use the Android platform audio decoders.
 
+## VC-1 video decoder
+
+`app/src/main/jniLibs/<abi>/libcybervc1.so` is a separate library with only the
+FFmpeg `vc1` decoder and an OpenGL ES output. Most phones have no VC-1 decoder;
+`Vc1VideoRenderer` is used only when Android has none, or when the user picks
+software decoding. It uses the same FFmpeg archive and NDK r26b. Rebuild on
+Linux or WSL:
+
+```bash
+android/native/vc1/build.sh <ndk-r26b> <ffmpeg-6.0.1> android/app/src/main/jniLibs
+```
+
 ## Runtime policy
 
 - `DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON`: Android system decoder

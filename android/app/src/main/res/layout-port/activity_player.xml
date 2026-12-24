@@ -425,7 +425,7 @@
             android:layout_width="@dimen/player_error_card_width"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
-            android:background="@drawable/player_side_panel_background"
+            android:background="@drawable/player_dialog_background"
             android:orientation="vertical"
             android:paddingStart="24dp"
             android:paddingTop="22dp"
@@ -449,6 +449,21 @@
                 android:lineSpacingMultiplier="1.15"
                 android:textColor="#BFFFFFFF"
                 android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/player_error_software"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="20dp"
+                android:background="@drawable/player_quality_chip"
+                android:backgroundTint="@null"
+                android:fontFamily="sans-serif-medium"
+                android:stateListAnimator="@null"
+                android:text="改用软件解码"
+                android:textAllCaps="false"
+                android:textColor="#FF5BE7FF"
+                android:textSize="14sp"
+                android:visibility="gone" />
 
             <Button
                 android:id="@+id/player_error_switch"

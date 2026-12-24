@@ -69,6 +69,10 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.session.MediaSession
@@ -138,6 +142,8 @@ class PlayerActivity : AppCompatActivity() {
         private const val PREF_ALLOW_CELLULAR_PLAYBACK = "allow_cellular_playback"
         private const val PREF_PARALLEL_BUFFER = "parallel_buffer"
         private const val LOG_TAG = "CyberStreamPlayer"
+        private const val MISSING_PICTURE_MS = 6_000L
+        private val RANGE_EXTENSION = Regex("^(hvc1|hev1)\\.[ABC]?4\\.")
         private const val STREAM_READ_TIMEOUT_MS = 45_000
 
         private data class StoredSession(
@@ -369,6 +375,10 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var playerErrorOverlay: View
     private lateinit var playerErrorMessage: TextView
     private lateinit var playerErrorSwitch: Button
+    private lateinit var playerErrorSoftware: Button
+
+    /** 用户在提示中选择软件解码后生效，直到退出播放器。 */
+    @Volatile private var softwareVideo = false
     private lateinit var audioManager: AudioManager
     private lateinit var session: JSONObject
     private lateinit var sessionId: String
@@ -465,6 +475,12 @@ class PlayerActivity : AppCompatActivity() {
     private var audioOutputOffload = false
 
     private val handler = Handler(Looper.getMainLooper())
+    private var pictureShown = false
+
+    /** 播放了一段时间仍没有画面。解码器可能不报错，只能靠首帧判断。 */
+    private val checkPicture = Runnable {
+        if (!pictureShown && player.isPlaying && videoTrackFormat() != null) showMissingPicture()
+    }
     private val hideGestureOverlays = Runnable {
         if (::seekGestureOverlay.isInitialized) seekGestureOverlay.visibility = View.GONE
         if (::adjustmentGestureOverlay.isInitialized) adjustmentGestureOverlay.visibility = View.GONE
@@ -563,7 +579,19 @@ class PlayerActivity : AppCompatActivity() {
         trackSelector = DefaultTrackSelector(this)
         // 不跟随系统无障碍字幕开关，首次选轨就优先中文。细分顺序由 subtitleIndex 决定。
         trackSelector.setParameters(trackSelector.buildUponParameters().setPreferredTextLanguages("zh-Hans", "zh-Hant", "zh"))
-        val renderersFactory = DefaultRenderersFactory(this)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildVideoRenderers(
+                context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector, enableDecoderFallback: Boolean,
+                eventHandler: Handler, eventListener: VideoRendererEventListener, allowedVideoJoiningTimeMs: Long, out: ArrayList<Renderer>,
+            ) {
+                super.buildVideoRenderers(
+                    context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback,
+                    eventHandler, eventListener, allowedVideoJoiningTimeMs, out,
+                )
+                // 排在系统解码器之后，只有系统放不了 VC-1 时才会用到。
+                out += Vc1VideoRenderer(allowedVideoJoiningTimeMs, eventHandler, eventListener)
+            }
+        }
             // Platform MediaCodec remains first. FFmpeg is used only when the
             // device cannot decode an audio format itself.
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -571,6 +599,15 @@ class PlayerActivity : AppCompatActivity() {
             // Let Media3 try the next decoder instead of failing on the first
             // broken implementation.
             .setEnableDecoderFallback(true)
+            .setMediaCodecSelector { mimeType, secure, tunneling ->
+                val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
+                when {
+                    !softwareVideo || !MimeTypes.isVideo(mimeType) -> decoders
+                    // 没有系统软件解码器时留空，由内置的 VC-1 解码器接手。
+                    mimeType == MimeTypes.VIDEO_VC1 && Vc1Native.available -> decoders.filter { it.softwareOnly }
+                    else -> decoders.filter { it.softwareOnly }.ifEmpty { decoders }
+                }
+            }
             // Vendor asynchronous MediaCodec implementations are a frequent
             // source of flush/release crashes during errors and rapid source
             // changes. The synchronous adapter is slightly less aggressive
@@ -616,6 +653,7 @@ class PlayerActivity : AppCompatActivity() {
         })
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) checkPictureLater()
                 emitProgress(
                     when {
                         reachedEnd -> "ended"
@@ -636,6 +674,7 @@ class PlayerActivity : AppCompatActivity() {
                 updateAudioButtonLabel(tracks)
                 updateSubtitleButtonLabel(tracks)
                 rebuildPortraitMoviePanel()
+                checkPictureLater()
             }
 
             override fun onCues(cueGroup: CueGroup) {
@@ -697,6 +736,11 @@ class PlayerActivity : AppCompatActivity() {
                 audioInputFormat = format
                 updateAudioButtonLabel(player.currentTracks)
                 rebuildPortraitMoviePanel()
+            }
+
+            override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                pictureShown = true
+                handler.removeCallbacks(checkPicture)
             }
 
             override fun onVideoInputFormatChanged(
@@ -965,6 +1009,7 @@ class PlayerActivity : AppCompatActivity() {
         playerErrorOverlay = surface.findViewById(R.id.player_error_overlay)
         playerErrorMessage = surface.findViewById(R.id.player_error_message)
         playerErrorSwitch = surface.findViewById(R.id.player_error_switch)
+        playerErrorSoftware = surface.findViewById(R.id.player_error_software)
         previousEpisodeButton = surface.findViewById(R.id.previous_episode_button)
         nextEpisodeButton = surface.findViewById(R.id.next_episode_button)
         portraitEpisodeGrid = surface.findViewById(R.id.portrait_episode_grid)
@@ -1044,13 +1089,14 @@ class PlayerActivity : AppCompatActivity() {
             currentQuality != null ->
                 "${currentQuality?.label} 画质播放失败。可以重试，或切换到原文件和其他画质。"
             error.errorCodeName.contains("DECODING", ignoreCase = true) ->
-                "当前设备无法稳定解码这个视频规格。可以重试一次；如果仍失败，请退出并选择兼容的片源。"
+                "当前设备无法稳定解码这个视频规格" + videoTrackFormat()?.let { "（${videoSpecLabel(it)}）" }.orEmpty() +
+                    "。可以重试一次；如果仍失败，请退出并选择兼容的片源。"
             error.errorCodeName.contains("NETWORK", ignoreCase = true) ||
                 error.errorCodeName.contains("TIMEOUT", ignoreCase = true) ->
                 "媒体连接失败。请检查网络后重试，播放进度会保留。"
             isSourceError(error) -> {
                 val status = findHttpStatusCode(error)?.let { "HTTP $it" } ?: error.errorCodeName
-                "无法从挂载点读取这个文件（$status）。请检查挂载点是否可用，或退出后选择其他片源。"
+                "无法从资源库读取这个文件（$status）。请检查资源库是否可用，或退出后选择其他片源。"
             }
             else ->
                 "播放器遇到错误（${error.errorCodeName}）。可以重试，或退出后选择其他片源。"
@@ -1058,6 +1104,50 @@ class PlayerActivity : AppCompatActivity() {
         playerErrorOverlay.visibility = View.VISIBLE
         playerErrorOverlay.bringToFront()
         updateErrorSwitchButton()
+        updateSoftwareButton(!isSourceError(error) && error.errorCodeName.contains("DECOD"))
+        setLockButtonShown(false)
+    }
+
+    /** 硬件解码放不出画面，且有软件解码器支持该规格时，提供手动切换。 */
+    private fun updateSoftwareButton(decodingProblem: Boolean) {
+        val format = if (decodingProblem && !softwareVideo) videoTrackFormat() else null
+        playerErrorSoftware.visibility = if (format != null && hasUnusedSoftwareDecoder(format)) View.VISIBLE else View.GONE
+        playerErrorSoftware.setOnClickListener {
+            val resource = currentResource ?: return@setOnClickListener
+            softwareVideo = true
+            loadResource(
+                resource, player.currentPosition.coerceAtLeast(0L), shouldPlay = true, selectedQuality = currentQuality,
+                resetTrackSelection = false,
+            )
+        }
+    }
+
+    private fun hasUnusedSoftwareDecoder(format: Format): Boolean = runCatching {
+        if (Vc1VideoRenderer.supports(format)) return videoDecoderName != Vc1VideoRenderer.DECODER_NAME
+        // 系统软件解码器不支持 HEVC 范围扩展，但 Media3 识别不出这个规格，会误报为支持。
+        if (RANGE_EXTENSION.containsMatchIn(format.codecs.orEmpty())) return false
+        MediaCodecSelector.DEFAULT.getDecoderInfos(format.sampleMimeType ?: return false, false, false)
+            .any { it.softwareOnly && it.isFormatFunctionallySupported(this, format) }
+    }.getOrDefault(false)
+
+    private fun checkPictureLater() {
+        handler.removeCallbacks(checkPicture)
+        if (!pictureShown && player.isPlaying) handler.postDelayed(checkPicture, MISSING_PICTURE_MS)
+    }
+
+    /** 有声音没画面时说明原因并暂停，由用户决定下一步。 */
+    private fun showMissingPicture() {
+        if (!::playerErrorOverlay.isInitialized || didFinish) return
+        val format = videoTrackFormat() ?: return
+        Log.w(LOG_TAG, "No picture: ${format.sampleMimeType} ${format.codecs} decoder=$videoDecoderName")
+        unlockScreen(showControls = false)
+        player.playWhenReady = false
+        playerErrorMessage.text = "这台设备放不出这个视频的画面，只有声音。\n视频规格：${videoSpecLabel(format)}。\n" +
+            "可以重试，或退出后选择其他片源。"
+        playerErrorOverlay.visibility = View.VISIBLE
+        playerErrorOverlay.bringToFront()
+        updateErrorSwitchButton()
+        updateSoftwareButton(decodingProblem = true)
         setLockButtonShown(false)
     }
 
@@ -1959,6 +2049,8 @@ class PlayerActivity : AppCompatActivity() {
         videoDecoderName = null
         audioInputFormat = null
         videoInputFormat = null
+        pictureShown = false
+        handler.removeCallbacks(checkPicture)
         audioOutputEncoding = null
         audioOutputSampleRate = null
         audioOutputChannelCount = null
@@ -4043,6 +4135,27 @@ class PlayerActivity : AppCompatActivity() {
         return null
     }
 
+    /** 片源中的视频轨。设备不支持时不会被选中，这里仍然返回。 */
+    private fun videoTrackFormat(): Format? = videoInputFormat ?: selectedTrackFormat(C.TRACK_TYPE_VIDEO)
+        ?: player.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }?.getTrackFormat(0)
+
+    /** 编码、规格和位深，用于判断设备能否解码。 */
+    private fun videoSpecLabel(format: Format): String {
+        val codecs = format.codecs.orEmpty()
+        val profile = codecs.split('.').takeIf { it.size > 1 && (it[0] == "hvc1" || it[0] == "hev1") }?.let {
+            when (it[1].trimStart('A', 'B', 'C')) {
+                "1" -> "Main"
+                "2" -> "Main 10"
+                "3" -> "Main Still"
+                "4" -> "范围扩展（4:2:2、4:4:4 或 12 位）"
+                else -> null
+            }
+        }
+        val depth = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 }?.let { "$it 位" }
+        return listOfNotNull(videoCodecLabel(format), profile, depth, videoSizeLabel(format), codecs.takeIf { it.isNotBlank() }).distinct()
+            .joinToString(" · ")
+    }
+
     private fun showPlaybackInfo() {
         activePanelKind = "playback_info"
         sidePanelTitle.text = "播放信息"
@@ -4073,7 +4186,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun buildPlaybackInfo(): String {
-        val video = videoInputFormat ?: selectedTrackFormat(C.TRACK_TYPE_VIDEO)
+        val video = videoTrackFormat()
         val audio = audioInputFormat ?: selectedTrackFormat(C.TRACK_TYPE_AUDIO)
         val technical = currentResource?.optJSONObject("technical")
         return buildString {
@@ -4090,12 +4203,13 @@ class PlayerActivity : AppCompatActivity() {
                 appendLine("  编码：${technical?.optString("videoCodec")?.takeIf { it.isNotBlank() } ?: "等待解析"}")
                 appendLine("  HDR：${technical?.optString("dynamicRange")?.takeIf { it.isNotBlank() } ?: "未标记"}")
             } else {
-                appendLine("  编码：${videoCodecLabel(video)}")
+                appendLine("  编码：${videoSpecLabel(video)}")
                 appendLine("  画面：${videoSizeLabel(video)} · ${frameRateLabel(video)}")
                 appendLine("  HDR：${hdrLabel(video)}")
             }
             technical?.optString("bitDepth")?.takeIf { it.isNotBlank() }?.let { appendLine("  位深：$it") }
             appendLine("  解码器：${decoderDescription(videoDecoderName)}")
+            appendLine("  画面：${if (pictureShown) "已显示" else "尚未显示"}")
             appendLine()
             appendLine("音频")
             if (audio == null) {
@@ -4195,6 +4309,7 @@ class PlayerActivity : AppCompatActivity() {
         MimeTypes.VIDEO_AV1 -> "AV1"
         MimeTypes.VIDEO_VP9 -> "VP9"
         MimeTypes.VIDEO_VP8 -> "VP8"
+        MimeTypes.VIDEO_VC1 -> "VC-1"
         else -> format.codecs?.takeIf { it.isNotBlank() }
             ?: format.sampleMimeType?.takeIf { it.isNotBlank() }
             ?: "未知"
@@ -4271,6 +4386,9 @@ class PlayerActivity : AppCompatActivity() {
     fun audioDecoderNameForTesting(): String? = audioDecoderName
 
     fun audioMimeTypeForTesting(): String? = audioInputFormat?.sampleMimeType
+
+    fun pictureForTesting(): String = "shown=$pictureShown decoder=$videoDecoderName " +
+        "spec=${videoTrackFormat()?.let(::videoSpecLabel)} software=${playerErrorSoftware.visibility == View.VISIBLE} overlay=${playerErrorOverlay.visibility == View.VISIBLE}"
 
     fun lastPlaybackErrorForTesting(): String? = lastError
 

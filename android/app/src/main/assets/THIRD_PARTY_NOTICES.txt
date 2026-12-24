@@ -16,11 +16,12 @@ Corresponding source:
 
 The enabled decoders are:
 
-  aac ac3 eac3 dca truehd flac opus vorbis mp3 alac
+  audio: aac ac3 eac3 dca truehd flac opus vorbis mp3 alac
+  video: vc1 (libcybervc1.so)
 
 No FFmpeg encoder, muxer, network protocol, GPL component, or non-free
 component is enabled. Reproducible build details are recorded in
-android/FFMPEG_BUILD.md in the CyberStream frontend source tree.
+android/FFMPEG_BUILD.md and android/native/vc1 in the CyberStream frontend source tree.
 
 AndroidX Media3 FFmpeg decoder module 1.10.1
 --------------------------------------------
