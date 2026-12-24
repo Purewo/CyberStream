@@ -351,6 +351,49 @@ class PlayerLocalPlaybackTest {
         idle()
     }
 
+    /** 播放器各个入口打开的面板都使用统一的切角外框，画面偏亮时按钮仍有深色底。 */
+    private fun checkPanels(prefix: String) {
+        val activity = launch("series", "e2", *longSeason())
+        screenshot(activity, "$prefix-cellular")
+        assertTrue(activity.findViewById<View>(R.id.cellular_warning_allow_always).background is NeonDrawable)
+        for (id in listOf(R.id.cellular_warning_allow_once, R.id.cellular_warning_allow_always)) {
+            val button = activity.findViewById<View>(id)
+            val visible = Rect()
+            assertTrue(button.getGlobalVisibleRect(visible))
+            assertEquals("按钮超出屏幕", button.width, visible.width())
+        }
+        allowCellular(activity)
+        activity.findViewById<View>(R.id.player_error_overlay).visibility = View.GONE
+        activity.findViewById<View>(R.id.media_player_view).setBackgroundColor(0xFFB8C4D0.toInt())
+        assertTrue(activity.findViewById<View>(R.id.side_panel).background is NeonDrawable)
+        val items = activity.findViewById<LinearLayout>(R.id.side_panel_items)
+        for ((name, button) in listOf("subtitle" to R.id.subtitle_button, "audio" to R.id.audio_button, "settings" to R.id.settings_button)) {
+            assertTrue(name, activity.findViewById<View>(button).background is NeonDrawable)
+            activity.findViewById<View>(button).performClick()
+            layout(activity)
+            screenshot(activity, "$prefix-$name")
+            val rows = (0 until items.childCount).map(items::getChildAt)
+            assertTrue(name, rows.isNotEmpty() && rows.all { it.background is NeonDrawable })
+        }
+        (0 until items.childCount).map(items::getChildAt).first { it.findViewById<TextView>(R.id.panel_item_title)?.text == "睡眠定时" }.performClick()
+        layout(activity)
+        screenshot(activity, "$prefix-choices")
+        assertEquals(1, (0 until items.childCount).count { items.getChildAt(it).isSelected })
+        activity.findViewById<View>(R.id.side_panel_close).performClick()
+        idle()
+        activity.findViewById<View>(R.id.side_panel).visibility = View.GONE
+        activity.findViewById<View>(R.id.side_panel_scrim).visibility = View.GONE
+        layout(activity)
+        screenshot(activity, "$prefix-controls")
+    }
+
+    @Test
+    fun landscapePanelsShareTheNeonStyle() = checkPanels("32-player-panels")
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-port-xhdpi")
+    fun portraitPanelsShareTheNeonStyle() = checkPanels("33-player-portrait-panels")
+
     private fun assertSourceButtonFollowsAvailableSources() {
         val file = folder.newFile("video.mkv").apply { writeText("x") }
         fun check(expected: Int, kind: String, initial: String, vararg resources: JSONObject) {

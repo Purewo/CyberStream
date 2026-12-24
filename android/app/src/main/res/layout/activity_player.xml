@@ -212,7 +212,7 @@
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:layout_weight="1"
-                    android:background="@drawable/player_cellular_warning_once"
+                    android:background="@drawable/player_quality_chip"
                     android:fontFamily="sans-serif-medium"
                     android:text="重试"
                     android:textAllCaps="false"
@@ -225,11 +225,11 @@
                     android:layout_height="match_parent"
                     android:layout_marginStart="12dp"
                     android:layout_weight="1"
-                    android:background="@drawable/player_cellular_warning_always"
+                    android:background="@drawable/player_control_chip"
                     android:fontFamily="sans-serif-medium"
                     android:text="退出播放"
                     android:textAllCaps="false"
-                    android:textColor="#FF111318"
+                    android:textColor="#F2FFFFFF"
                     android:textSize="14sp" />
             </LinearLayout>
         </LinearLayout>
@@ -293,7 +293,7 @@
             android:layout_height="1dp"
             android:layout_marginTop="6dp"
             android:layout_marginBottom="12dp"
-            android:background="#1FFFFFFF" />
+            android:background="@drawable/player_panel_divider" />
 
         <ScrollView
             android:layout_width="match_parent"

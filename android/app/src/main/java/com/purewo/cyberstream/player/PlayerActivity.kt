@@ -146,8 +146,7 @@ class PlayerActivity : AppCompatActivity() {
         private const val STATE_PLAYING_LOCAL = "cyberstream.state.playing_local"
         private const val STATE_CELLULAR_ALLOWED_FOR_SESSION = "cyberstream.state.cellular_allowed"
         private const val EPISODE_COLUMNS = 6
-        private const val NEON_CYAN = 0xFF5BE7FF.toInt()
-        private const val NEON_VIOLET = 0xFFBF5AF2.toInt()
+        private const val NEON_CYAN = NeonDrawable.CYAN
         private const val PLAYER_PREFERENCES = "cyber_player_settings"
         private const val PREF_ALLOW_CELLULAR_PLAYBACK = "allow_cellular_playback"
         private const val PREF_PARALLEL_BUFFER = "parallel_buffer"
@@ -1616,7 +1615,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun applyLockState() {
         if (!::lockButton.isInitialized) return
         lockButton.setImageResource(if (screenLocked) R.drawable.ic_player_lock else R.drawable.ic_player_lock_open)
-        lockButton.setBackgroundResource(if (screenLocked) R.drawable.player_lock_button_locked else R.drawable.player_lock_button)
+        lockButton.isSelected = screenLocked
         lockButton.contentDescription = if (screenLocked) "屏幕已锁定，点按解锁" else "锁定屏幕"
         lockShield.visibility = if (screenLocked) View.VISIBLE else View.GONE
         if (screenLocked) {
@@ -1941,9 +1940,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /** @param accent 有集名的一集以紫色为主，便于和普通集区分 */
-    private fun neon(selected: Boolean, accent: Boolean = false) = NeonDrawable(
-        if (accent) NEON_VIOLET else NEON_CYAN, if (accent) NEON_CYAN else NEON_VIOLET, selected, applicationContext.resources.displayMetrics.density,
-    )
+    private fun neon(selected: Boolean, accent: Boolean = false) = NeonDrawable(selected, accent, applicationContext.resources.displayMetrics.density)
 
     /** 在方格与列表之间切换，图标表示点按后的样式。 */
     private fun bindEpisodeLayoutButton(button: ImageButton, onChange: () -> Unit) {
@@ -3043,7 +3040,7 @@ class PlayerActivity : AppCompatActivity() {
                 loadResource(resource, position, shouldPlay = shouldPlay, resetTrackSelection = true)
                 oldPreview?.takeIf { it != file }?.delete()
                 previewButton.text = "预览中"
-                row.setBackgroundResource(R.drawable.player_panel_item_selected)
+                row.isSelected = true
                 status.text = "正在预览此字幕 · 尚未绑定"
             }
         }
@@ -3817,7 +3814,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         row.findViewById<TextView>(R.id.panel_item_selected).visibility =
             if (item.selected) View.VISIBLE else View.GONE
-        if (item.selected) row.setBackgroundResource(R.drawable.player_panel_item_selected)
+        row.isSelected = item.selected
         row.isEnabled = item.enabled
         row.alpha = if (item.enabled) 1f else 0.42f
         if (item.enabled) {
@@ -3998,11 +3995,9 @@ class PlayerActivity : AppCompatActivity() {
                 minHeight = 0
                 textSize = 13f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(if (selected) 0xFF5BE7FF.toInt() else 0xEFFFFFFF.toInt())
+                setTextColor(if (selected) NEON_CYAN else 0xEFFFFFFF.toInt())
                 setPadding(dp(15), 0, dp(15), 0)
-                setBackgroundResource(
-                    if (selected) R.drawable.player_season_chip_selected else R.drawable.player_season_chip,
-                )
+                background = neon(selected)
                 stateListAnimator = null
                 isEnabled = !selected
                 setOnClickListener { switchToResource(resource, preservePosition = true) }
@@ -4098,7 +4093,7 @@ class PlayerActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(12))
-            setBackgroundResource(R.drawable.player_technical_card)
+            setBackgroundResource(R.drawable.player_panel_item_background)
         }
         card.addView(
             TextView(this).apply {

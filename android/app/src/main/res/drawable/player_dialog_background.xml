@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#F5191C23" />
-    <corners android:radius="24dp" />
-</shape>
+<drawable xmlns:app="http://schemas.android.com/apk/res-auto"
+    class="com.purewo.cyberstream.player.NeonDrawable"
+    app:neonStyle="dialog" />

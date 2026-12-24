@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="cellular_warning_art_width">540dp</dimen>
+    <dimen name="cellular_warning_art_height">304dp</dimen>
+    <dimen name="cellular_warning_actions_width">-1px</dimen>
+</resources>

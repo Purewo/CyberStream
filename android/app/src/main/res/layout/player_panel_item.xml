@@ -27,7 +27,7 @@
             android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
             android:maxLines="2"
-            android:textColor="#F2FFFFFF"
+            android:textColor="@color/player_source_title"
             android:textSize="15sp" />
 
         <TextView

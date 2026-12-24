@@ -312,7 +312,7 @@ class CoreLoopSmokeTest {
     }
 
     private fun openDetail() = openHome().also {
-        compose.onNodeWithText("详情").performClick()
+        compose.onNodeWithTag("hero").performClick()
         awaitText("继续播放 第 2 集 · 21:00")
     }
 
@@ -670,14 +670,14 @@ class CoreLoopSmokeTest {
         compose.onAllNodes(hasSetTextAction()).onLast().performTextInput("test-password")
         compose.onNodeWithText("登录").performClick()
 
-        // 首屏同时可见推荐操作与继续观看。
+        // 竖屏大图不放按钮，点击大图进入详情。
         awaitText("继续观看").assertIsDisplayed()
-        awaitText("继续播放").assertIsDisplayed()
+        for (text in listOf("继续播放", "立即播放", "详情")) compose.onNodeWithText(text).assertDoesNotExist()
         awaitText("第 1 季 第 2 集 · 剩余 24 分钟").assertIsDisplayed()
         awaitRequest { "/image/wide-m0" in it }
         screenshot("2-home")
 
-        compose.onNodeWithText("详情").performClick()
+        compose.onNodeWithTag("hero").performClick()
         awaitText("继续播放 第 2 集 · 21:00").assertIsDisplayed()
         listOf("REMUX", "4K", "杜比视界", "Dolby TrueHD 7.1 Atmos", "18.4 GB", "IMAX").forEach { awaitText(it).assertIsDisplayed() }
         listOf("HEVC", "x265").forEach { compose.onAllNodesWithText(it, substring = true, ignoreCase = true).assertCountEquals(0) }

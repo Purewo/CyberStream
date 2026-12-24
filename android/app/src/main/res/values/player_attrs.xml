@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 播放器统一外框，在 drawable 里以 class="com.purewo.cyberstream.player.NeonDrawable" 使用。 -->
+    <declare-styleable name="NeonDrawable">
+        <attr name="neonStyle" format="enum">
+            <!-- 普通按钮和列表行，选中时自动高亮。 -->
+            <enum name="line" value="0" />
+            <!-- 需要强调的描边按钮。 -->
+            <enum name="strong" value="1" />
+            <!-- 实心主按钮，配深色文字。 -->
+            <enum name="solid" value="2" />
+            <enum name="dialog" value="3" />
+            <!-- 横屏右侧面板，只描左边。 -->
+            <enum name="side" value="4" />
+            <!-- 竖屏底部面板，只描上边。 -->
+            <enum name="sheet" value="5" />
+        </attr>
+        <attr name="neonCut" format="dimension" />
+    </declare-styleable>
+</resources>

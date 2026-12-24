@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- -1px 即 match_parent，竖屏时按钮与屏幕同宽，不会超出边缘。 -->
+    <dimen name="cellular_warning_actions_width">-1px</dimen>
+    <dimen name="player_error_card_width">-1px</dimen>
+</resources>

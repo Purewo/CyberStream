@@ -27,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,7 +68,6 @@ import com.purewo.cyberstream.data.PlayOptions
 import com.purewo.cyberstream.data.continueWatching
 import com.purewo.cyberstream.ui.Artwork
 import com.purewo.cyberstream.ui.CyberActions
-import com.purewo.cyberstream.ui.GhostButton
 import com.purewo.cyberstream.ui.GlowQuote
 import com.purewo.cyberstream.ui.LoadingBox
 import com.purewo.cyberstream.ui.LocalContainer
@@ -151,7 +149,7 @@ fun HomeScreen(actions: CyberActions, playback: PlaybackViewModel) {
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = LocalWide.current
-        val heroHeight = if (wide) (maxHeight * 0.86f).coerceIn(300.dp, 560.dp) else (maxHeight * 0.52f).coerceAtLeast(340.dp)
+        val heroHeight = if (wide) (maxHeight * 0.86f).coerceIn(300.dp, 560.dp) else (maxHeight * 0.52f - 64.dp).coerceAtLeast(276.dp)
         // 横屏一屏露出五张半海报，提示可以继续横滑。
         val posterWidth = if (wide) (maxWidth - PagePadding * 2 - 12.dp * 5) / 5.5f else 114.dp
         val rowModifier = if (wide) Modifier.safeSides() else Modifier
@@ -230,10 +228,10 @@ private fun TopBar(solid: Boolean, actions: CyberActions) {
     }
 }
 
+/** 竖屏大图。空间有限不放按钮，点击任意位置进入详情，续播由下方的「继续观看」承担。 */
 @Composable
 private fun Hero(movie: Movie, height: Dp, actions: CyberActions) {
-    val resuming = movie.userData?.resumable == true
-    Box(Modifier.fillMaxWidth().height(height).clickable { actions.open(movie) }) {
+    Box(Modifier.fillMaxWidth().height(height).testTag("hero").clickable(onClickLabel = "查看详情") { actions.open(movie) }) {
         Artwork(
             movie.backdropUrls.ifEmpty { movie.posterUrls }, movie.title, Modifier.fillMaxSize(), alignment = Alignment.TopCenter,
         )
@@ -252,12 +250,6 @@ private fun Hero(movie: Movie, height: Dp, actions: CyberActions) {
                     it, Modifier.padding(top = 8.dp), color = skin.textSecondary, fontSize = 13.sp, lineHeight = 19.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
-            }
-            Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                PrimaryButton(
-                    if (resuming) "继续播放" else "立即播放", Modifier.weight(1.5f), rememberVectorPainter(Icons.Filled.PlayArrow),
-                ) { actions.resume(movie) }
-                GhostButton("详情", Modifier.weight(1f).height(50.dp), rememberVectorPainter(Icons.Outlined.Info)) { actions.open(movie) }
             }
         }
     }
