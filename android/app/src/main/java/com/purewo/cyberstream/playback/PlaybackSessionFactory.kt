@@ -104,7 +104,7 @@ class PlaybackSessionFactory(private val urls: BackendUrls) {
         val userAgent = userAgent(resource)
         val season = (resource.season ?: groupedSeason)?.takeIf { it >= 0 }
         val episode = resource.episode
-        val suffix = if (season != null && episode != null) String.format(Locale.ROOT, " S%02dE%02d", season, episode) else ""
+        val suffix = if (season != null && episode != null && episode > 0) String.format(Locale.ROOT, " S%02dE%02d", season, episode) else ""
         val primaryBadges = listOf(
             tech?.text("video_resolution_badge_label") ?: media?.text("resolution"),
             tech?.text("video_dynamic_range_label") ?: media?.text("hdr"),
@@ -117,6 +117,7 @@ class PlaybackSessionFactory(private val urls: BackendUrls) {
         return jsonOf(
             "id" to id,
             "title" to resource.title,
+            "episodeTitle" to resource.episodeTitle,
             "episode" to episode?.toString(),
             "season" to season,
             "direct" to jsonOf(

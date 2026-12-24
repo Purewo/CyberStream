@@ -89,7 +89,7 @@ fun DownloadStrip(item: DownloadItem, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxWidth().testTag("download-strip")) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                listOfNotNull(item.resource.episode?.let { "第 $it 集" }, state).joinToString(" · "), Modifier.weight(1f),
+                listOfNotNull(item.resource.episodeName, state).joinToString(" · "), Modifier.weight(1f),
                 color = if (item.status == DownloadStatus.Failed) skin.danger else skin.textSecondary,
                 fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )

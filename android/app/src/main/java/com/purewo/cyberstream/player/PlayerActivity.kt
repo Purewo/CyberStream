@@ -18,6 +18,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.util.Rational
 import android.view.Gravity
@@ -37,10 +40,12 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -80,6 +85,8 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
+import com.purewo.cyberstream.data.EpisodeLayout
+import com.purewo.cyberstream.data.episodeRanges
 import com.purewo.cyberstream.R
 import com.purewo.cyberstream.playback.PlaybackProgress
 import com.purewo.cyberstream.playback.PlaybackProgressBus
@@ -138,6 +145,9 @@ class PlayerActivity : AppCompatActivity() {
         private const val STATE_POSITION_MS = "cyberstream.state.position_ms"
         private const val STATE_PLAYING_LOCAL = "cyberstream.state.playing_local"
         private const val STATE_CELLULAR_ALLOWED_FOR_SESSION = "cyberstream.state.cellular_allowed"
+        private const val EPISODE_COLUMNS = 6
+        private const val NEON_CYAN = 0xFF5BE7FF.toInt()
+        private const val NEON_VIOLET = 0xFFBF5AF2.toInt()
         private const val PLAYER_PREFERENCES = "cyber_player_settings"
         private const val PREF_ALLOW_CELLULAR_PLAYBACK = "allow_cellular_playback"
         private const val PREF_PARALLEL_BUFFER = "parallel_buffer"
@@ -387,8 +397,11 @@ class PlayerActivity : AppCompatActivity() {
     private var nextEpisodeButton: View? = null
     private var portraitEpisodeGrid: GridLayout? = null
     private var portraitEpisodeSummary: TextView? = null
-    private var portraitSeasonScroll: HorizontalScrollView? = null
-    private var portraitSeasonTabs: LinearLayout? = null
+    /** 用户选中的集数分段：季与页码。为空时显示正在播放的那一段。 */
+    private var episodePage: Pair<String, Int>? = null
+    private var episodePageResource: String? = null
+    private var seasonMenuOpen = false
+    private val digitFont by lazy { ResourcesCompat.getFont(this, R.font.orbitron_bold) }
     private var portraitEpisodeSection: View? = null
     private var portraitMovieSection: ScrollView? = null
     private var portraitMovieSourcesScroll: HorizontalScrollView? = null
@@ -1014,8 +1027,6 @@ class PlayerActivity : AppCompatActivity() {
         nextEpisodeButton = surface.findViewById(R.id.next_episode_button)
         portraitEpisodeGrid = surface.findViewById(R.id.portrait_episode_grid)
         portraitEpisodeSummary = surface.findViewById(R.id.portrait_episode_summary)
-        portraitSeasonScroll = surface.findViewById(R.id.portrait_season_scroll)
-        portraitSeasonTabs = surface.findViewById(R.id.portrait_season_tabs)
         portraitEpisodeSection = surface.findViewById(R.id.portrait_episode_section)
         portraitMovieSection = surface.findViewById(R.id.portrait_movie_section)
         portraitMovieSourcesScroll = surface.findViewById(R.id.portrait_movie_sources_scroll)
@@ -1044,7 +1055,10 @@ class PlayerActivity : AppCompatActivity() {
         )
 
         backButton.setOnClickListener { closePlayer() }
-        sourceButton.setOnClickListener { showSourcePanel() }
+        sourceButton.setOnClickListener {
+            seasonMenuOpen = false
+            showSourcePanel()
+        }
         audioButton.setOnClickListener { showAudioPanel() }
         subtitleButton.setOnClickListener { showSubtitlePanel() }
         qualityButton.setOnClickListener { showQualityPanel() }
@@ -1214,8 +1228,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         playerTitle.text = playerDisplayTitle(resource)
-        val resourceIndex = currentResourceIndex()
-        updateEpisodeNavigation(resourceIndex)
+        updateEpisodeNavigation()
         if (::player.isInitialized) {
             updateAudioButtonLabel(player.currentTracks)
             updateSubtitleButtonLabel(player.currentTracks)
@@ -1825,10 +1838,6 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun findResourceAt(index: Int): JSONObject? = resources.optJSONObject(index)
 
-    private fun currentResourceIndex(): Int = (0 until resources.length()).firstOrNull {
-        resources.optJSONObject(it)?.optString("id") == currentResource?.optString("id")
-    } ?: 0
-
     private fun switchEpisodeBy(offset: Int): Boolean {
         if (contentKind != "series") return false
         val groups = allEpisodeGroups()
@@ -1863,7 +1872,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateEpisodeNavigation(selectedIndex: Int) {
+    private fun updateEpisodeNavigation() {
         if (contentKind != "series") {
             previousEpisodeButton?.visibility = View.GONE
             nextEpisodeButton?.visibility = View.GONE
@@ -1884,124 +1893,221 @@ class PlayerActivity : AppCompatActivity() {
             alpha = if (isEnabled) 1f else 0.35f
         }
         activeSeasonKey = seasonSectionForResource(currentResource)?.key ?: activeSeasonKey
-        rebuildPortraitSeasonTabs()
-        rebuildPortraitEpisodeGrid(selectedIndex)
+        if (currentId != episodePageResource) {
+            episodePage = null
+            episodePageResource = currentId
+        }
+        seasonMenuOpen = false
+        rebuildPortraitEpisodeGrid()
     }
 
-    private fun rebuildPortraitSeasonTabs() {
-        val scroll = portraitSeasonScroll ?: return
-        val tabs = portraitSeasonTabs ?: return
-        val hasMultipleSections = seasonSections.size > 1
-        scroll.visibility = if (hasMultipleSections) View.VISIBLE else View.GONE
-        tabs.removeAllViews()
-        if (!hasMultipleSections) return
-
-        val activeSection = selectedSeasonSection()
-        var selectedButton: Button? = null
-        seasonSections.forEach { section ->
-            val selected = section.key == activeSection.key
-            val button = Button(this).apply {
-                text = section.title
-                contentDescription = "查看${section.title}"
-                isAllCaps = false
-                minWidth = 0
-                minHeight = 0
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(if (selected) 0xFF5BE7FF.toInt() else 0xCFFFFFFF.toInt())
-                setPadding(dp(15), 0, dp(15), 0)
-                setBackgroundResource(
-                    if (selected) R.drawable.player_season_chip_selected else R.drawable.player_season_chip,
-                )
-                stateListAnimator = null
-                setOnClickListener {
-                    if (activeSeasonKey != section.key) {
-                        activeSeasonKey = section.key
-                        rebuildPortraitSeasonTabs()
-                        rebuildPortraitEpisodeGrid(currentResourceIndex())
-                    }
-                }
-            }
-            tabs.addView(
-                button,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(36),
-                ).apply {
-                    marginEnd = dp(8)
-                },
-            )
-            if (selected) selectedButton = button
-        }
-        selectedButton?.let { button ->
-            scroll.post {
-                scroll.smoothScrollTo((button.left - dp(16)).coerceAtLeast(0), 0)
-            }
-        }
-    }
-
-    private fun rebuildPortraitEpisodeGrid(selectedIndex: Int) {
+    private fun rebuildPortraitEpisodeGrid() {
         val grid = portraitEpisodeGrid ?: return
-        if (contentKind != "series") {
-            grid.removeAllViews()
+        grid.removeAllViews()
+        if (contentKind != "series") return
+        val section = selectedSeasonSection()
+        val groups = episodeGroupsForSeason(section)
+        portraitEpisodeSummary?.let { bindSeasonButton(it, section, groups.size, ::rebuildPortraitEpisodeGrid) }
+        bindEpisodeLayoutButton(findViewById(R.id.portrait_episode_layout), ::rebuildPortraitEpisodeGrid)
+        fillEpisodes(grid, section, groups, ::rebuildPortraitEpisodeGrid) {
+            activeSeasonKey = it.key
+            rebuildPortraitEpisodeGrid()
+        }
+    }
+
+    /** 多季时显示当前季，点按在选集上方展开季列表；只有一季时只写总集数。 */
+    private fun bindSeasonButton(view: TextView, section: SeasonSection, count: Int, refresh: () -> Unit) {
+        if (seasonSections.size <= 1) {
+            view.text = "共 $count 集"
+            view.background = null
+            view.setTextColor(0x8FFFFFFF.toInt())
+            view.setPadding(0, 0, 0, 0)
+            view.isClickable = false
             return
         }
-        val section = selectedSeasonSection()
-        val visibleGroups = episodeGroupsForSeason(section)
-        portraitEpisodeSummary?.text = if (seasonSections.size > 1) {
-            "${section.title} · 共 ${visibleGroups.size} 集"
-        } else {
-            "共 ${visibleGroups.size} 集"
+        view.text = SpannableStringBuilder(section.title).apply {
+            val start = length
+            append("  $count 集  ").setSpan(ForegroundColorSpan(0x99FFFFFF.toInt()), start, length, 0)
+            append(if (seasonMenuOpen) "▴" else "▾")
         }
-        grid.removeAllViews()
-        val margin = dp(4)
+        view.contentDescription = "${section.title}，共 $count 集，${if (seasonMenuOpen) "收起季列表" else "选择季"}"
+        view.setTextColor(NEON_CYAN)
+        view.background = neon(seasonMenuOpen)
+        view.setPadding(dp(14), dp(9), dp(12), dp(9))
+        view.setOnClickListener {
+            seasonMenuOpen = !seasonMenuOpen
+            refresh()
+        }
+    }
+
+    /** @param accent 有集名的一集以紫色为主，便于和普通集区分 */
+    private fun neon(selected: Boolean, accent: Boolean = false) = NeonDrawable(
+        if (accent) NEON_VIOLET else NEON_CYAN, if (accent) NEON_CYAN else NEON_VIOLET, selected, applicationContext.resources.displayMetrics.density,
+    )
+
+    /** 在方格与列表之间切换，图标表示点按后的样式。 */
+    private fun bindEpisodeLayoutButton(button: ImageButton, onChange: () -> Unit) {
+        val layout = EpisodeLayout(this)
+        button.setImageResource(if (layout.list) R.drawable.ic_episodes_grid else R.drawable.ic_episodes_list)
+        button.contentDescription = if (layout.list) "改用方格选集" else "改用列表选集"
+        button.setOnClickListener {
+            layout.list = !layout.list
+            onChange()
+        }
+    }
+
+    /**
+     * 竖屏选集区和横屏侧面板共用。网格固定 6 列：数字占 1 列，有集名的占 3 列，季列表、分段按钮和列表行占满。
+     * @param refresh 切换分段后重新填充
+     */
+    private fun fillEpisodes(
+        grid: GridLayout, section: SeasonSection, groups: List<EpisodeGroup>, refresh: () -> Unit, onSeason: (SeasonSection) -> Unit,
+    ) {
+        val list = EpisodeLayout(this).list
         val currentId = currentResource?.optString("id")
-        visibleGroups.forEachIndexed { displayIndex, group ->
-            val resource = group.resources.first()
-            val selected = group.resources.any { it.optString("id") == currentId }
-            val button = Button(this).apply {
-                text = portraitEpisodeLabel(resource, displayIndex)
-                contentDescription = buildString {
-                    append(resource.optString("title", "第 ${displayIndex + 1} 集"))
-                    if (group.resources.size > 1) append("，${group.resources.size} 个片源")
-                }
-                isAllCaps = false
-                minWidth = 0
-                minHeight = 0
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(if (selected) 0xFF5BE7FF.toInt() else 0xEFFFFFFF.toInt())
-                setPadding(dp(4), 0, dp(4), 0)
-                setBackgroundResource(
-                    if (selected) R.drawable.player_episode_chip_selected else R.drawable.player_episode_chip,
-                )
-                stateListAnimator = null
-                setOnClickListener {
-                    when {
-                        group.resources.size > 1 -> showEpisodeSources(group)
-                        !selected -> loadResource(resource, 0L, shouldPlay = true)
-                    }
-                }
+        fun number(group: EpisodeGroup) = group.resources.first().optString("episode").toIntOrNull()?.takeIf { it > 0 }
+        val currentIndex = groups.indexOfFirst { group -> group.resources.any { it.optString("id") == currentId } }
+        val pages = groups.chunked(EpisodeLayout.PAGE_SIZE)
+        val page = (episodePage?.takeIf { it.first == section.key }?.second ?: (currentIndex.coerceAtLeast(0) / EpisodeLayout.PAGE_SIZE))
+            .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        var row = 0
+        var column = 0
+        fun add(view: View, span: Int, height: Int, margin: Int) {
+            if (column + span > EPISODE_COLUMNS) {
+                row++
+                column = 0
             }
             grid.addView(
-                button,
-                GridLayout.LayoutParams(
-                    GridLayout.spec(displayIndex / 5),
-                    GridLayout.spec(displayIndex % 5, 1, 1f),
-                ).apply {
+                view,
+                GridLayout.LayoutParams(GridLayout.spec(row, GridLayout.TOP), GridLayout.spec(column, span, GridLayout.FILL, span.toFloat())).apply {
                     width = 0
-                    height = dp(46)
+                    this.height = height
                     setMargins(margin, margin, margin, margin)
                 },
             )
+            column += span
+        }
+        grid.columnCount = EPISODE_COLUMNS
+        // 首行占位让各列等宽，集数不满一行时方格也不会被拉宽。
+        repeat(EPISODE_COLUMNS) { add(Space(this), 1, 0, 0) }
+        if (seasonMenuOpen && seasonSections.size > 1) {
+            seasonSections.forEach { item ->
+                val line = episodeLine(item.title, "${episodeGroupsForSeason(item).size} 集", item.key == section.key, false) {
+                    seasonMenuOpen = false
+                    onSeason(item)
+                }
+                add(line.apply { contentDescription = "切换到${item.title}" }, EPISODE_COLUMNS, ViewGroup.LayoutParams.WRAP_CONTENT, dp(3))
+            }
+            return
+        }
+        val ranges = episodeRanges(groups, ::number)
+        if (ranges.isNotEmpty()) {
+            val chips = LinearLayout(this)
+            ranges.forEachIndexed { index, label ->
+                val chip = chipButton(label, index == page) {
+                    episodePage = section.key to index
+                    refresh()
+                }.apply {
+                    textSize = 12f
+                    typeface = digitFont
+                    setPadding(dp(14), 0, dp(14), 0)
+                }
+                chips.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(8) })
+            }
+            val scroller = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(chips)
+                post { chips.getChildAt(page)?.let { scrollTo((it.left - dp(16)).coerceAtLeast(0), 0) } }
+            }
+            add(scroller, EPISODE_COLUMNS, dp(34), dp(4))
+        }
+        pages.getOrNull(page).orEmpty().forEach { group ->
+            val resource = group.resources.first()
+            val selected = group.resources.any { it.optString("id") == currentId }
+            val number = number(group)
+            // 有集名时只显示集名；没有集号的条目用文件标题代替。
+            val title = group.resources.firstNotNullOfOrNull { it.optString("episodeTitle").ifBlank { null } }
+                ?: resource.optString("title").takeIf { number == null }
+            val name = title ?: "第 $number 集"
+            val open = {
+                when {
+                    group.resources.size > 1 -> showEpisodeSources(group)
+                    !selected -> {
+                        loadResource(resource, 0L, shouldPlay = true)
+                        closeSidePanel()
+                    }
+                }
+            }
+            val description = listOfNotNull(
+                name, if (group.resources.size > 1) "${group.resources.size} 个片源" else null, if (selected) "正在播放" else null,
+            ).joinToString("，")
+            if (list) {
+                val size = resource.optJSONObject("technical")?.optLong("sizeBytes", 0L)?.takeIf { it > 0 }?.let(::formatFileSize)
+                val trailing = if (group.resources.size > 1) "${group.resources.size} 个片源" else size
+                add(
+                    episodeLine(name, trailing, selected, title != null, open).apply { contentDescription = description },
+                    EPISODE_COLUMNS, ViewGroup.LayoutParams.WRAP_CONTENT, dp(3),
+                )
+            } else {
+                val chip = chipButton(title ?: number.toString().padStart(2, '0'), selected, title != null, open).apply {
+                    contentDescription = description
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    if (title == null) {
+                        textSize = 15f
+                        typeface = digitFont
+                    } else setPadding(dp(10), 0, dp(10), 0)
+                }
+                add(chip, if (title == null) 1 else EPISODE_COLUMNS / 2, dp(46), dp(4))
+            }
         }
     }
 
-    private fun portraitEpisodeLabel(resource: JSONObject, index: Int): String {
-        val episode = resource.optString("episode").trim()
-        return episode.toIntOrNull()?.toString()
-            ?: episode.takeIf { it.isNotBlank() }
-            ?: (index + 1).toString()
+    private fun chipButton(label: String, selected: Boolean, accent: Boolean = false, action: () -> Unit) = Button(this).apply {
+        text = label
+        isSelected = selected
+        isAllCaps = false
+        minWidth = 0
+        minHeight = 0
+        textSize = 13f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(if (selected) NEON_CYAN else 0xEFFFFFFF.toInt())
+        if (selected) setShadowLayer(dp(7).toFloat(), 0f, 0f, NEON_CYAN)
+        background = neon(selected, accent)
+        setPadding(dp(4), 0, dp(4), 0)
+        stateListAnimator = null
+        setOnClickListener { action() }
+    }
+
+    /** 列表里的一行，右侧只写大小、片源数或集数。 */
+    private fun episodeLine(name: String, trailing: String?, selected: Boolean, accent: Boolean, action: () -> Unit) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(48)
+        isSelected = selected
+        background = neon(selected, accent)
+        setPadding(dp(14), dp(8), dp(12), dp(8))
+        setOnClickListener { action() }
+        addView(
+            TextView(context).apply {
+                text = name
+                textSize = 15f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (selected) NEON_CYAN else 0xEFFFFFFF.toInt())
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        trailing?.let {
+            addView(
+                TextView(context).apply {
+                    text = it
+                    textSize = 12f
+                    setTextColor(0xFF45B8F5.toInt())
+                    setPadding(dp(12), 0, 0, 0)
+                },
+            )
+        }
     }
 
     private fun dp(value: Int): Int =
@@ -2273,55 +2379,41 @@ class PlayerActivity : AppCompatActivity() {
             ?: seasonSectionForResource(currentResource)
             ?: selectedSeasonSection()
         activeSeasonKey = section.key
-        val episodeGroups = episodeGroupsForSeason(section)
+        val groups = episodeGroupsForSeason(section)
 
         activePanelKind = "episodes"
-        sidePanelTitle.text = "剧集"
+        sidePanelTitle.text = "选集"
         sidePanelItems.removeAllViews()
-        if (seasonSections.size > 1) addSeasonTabsToPanel(section)
-        val summary = TextView(this).apply {
-            text = if (seasonSections.size > 1) {
-                "${section.title} · ${episodeGroups.size} 集"
-            } else {
-                "共 ${episodeGroups.size} 集"
-            }
-            textSize = 13f
-            setTextColor(0x8FFFFFFF.toInt())
-            setPadding(dp(4), dp(8), dp(4), dp(10))
-        }
-        sidePanelItems.addView(
-            summary,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-
-        episodeGroups.forEachIndexed { index, group ->
-            val resource = group.resources.first()
-            val selected = group.resources.any { it.optString("id") == currentId }
-            val episode = episodeLabel(resource)
-            val details = listOfNotNull(
-                resource.optString("title").takeIf { episode != null && it.isNotBlank() },
-                if (group.resources.size > 1) "${group.resources.size} 个片源" else resourceSummary(resource),
-                if (selected) "正在播放" else null,
-            ).joinToString(" · ")
-            addPanelItemRow(
-                PanelItem(
-                    title = episode ?: resource.optString("title", "第 ${index + 1} 集"),
-                    subtitle = details.takeIf { it.isNotBlank() },
-                    selected = selected,
-                    closeOnAction = group.resources.size <= 1,
-                    action = {
-                        if (group.resources.size > 1) {
-                            showEpisodeSources(group)
-                        } else if (!selected) {
-                            loadResource(resource, 0L, shouldPlay = true)
-                        }
-                    },
-                ),
+        val refresh = { showSourcePanel(section.key) }
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                TextView(context).apply {
+                    id = R.id.panel_season
+                    textSize = 14f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    bindSeasonButton(this, section, groups.size, refresh)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(4) },
+            )
+            addView(Space(context), LinearLayout.LayoutParams(0, 0, 1f))
+            addView(
+                ImageButton(context).apply {
+                    id = R.id.panel_episode_layout
+                    setBackgroundResource(android.R.color.transparent)
+                    setColorFilter(0xD9FFFFFF.toInt())
+                    setPadding(dp(11), dp(11), dp(11), dp(11))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    bindEpisodeLayoutButton(this, refresh)
+                },
+                LinearLayout.LayoutParams(dp(44), dp(44)),
             )
         }
+        sidePanelItems.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val grid = GridLayout(this)
+        fillEpisodes(grid, section, groups, refresh) { showSourcePanel(it.key) }
+        sidePanelItems.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         if (!sidePanelOpen) openSidePanel()
     }
 
@@ -2398,66 +2490,10 @@ class PlayerActivity : AppCompatActivity() {
         ).joinToString(" · ").takeIf { it.isNotBlank() }
     }
 
-    private fun addSeasonTabsToPanel(selectedSection: SeasonSection) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        seasonSections.forEach { section ->
-            val selected = section.key == selectedSection.key
-            val button = Button(this).apply {
-                text = section.title
-                contentDescription = "查看${section.title}"
-                isAllCaps = false
-                minWidth = 0
-                minHeight = 0
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(if (selected) 0xFF5BE7FF.toInt() else 0xCFFFFFFF.toInt())
-                setPadding(dp(15), 0, dp(15), 0)
-                setBackgroundResource(
-                    if (selected) R.drawable.player_season_chip_selected else R.drawable.player_season_chip,
-                )
-                stateListAnimator = null
-                setOnClickListener {
-                    if (!selected) showSourcePanel(section.key)
-                }
-            }
-            row.addView(
-                button,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(38),
-                ).apply {
-                    marginEnd = dp(8)
-                },
-            )
-        }
-        val scroller = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            setPadding(dp(2), dp(4), dp(2), dp(6))
-            addView(
-                row,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
-            )
-        }
-        sidePanelItems.addView(
-            scroller,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(50),
-            ),
-        )
-    }
-
     private fun episodeLabel(resource: JSONObject): String? {
+        resource.optString("episodeTitle").takeIf { it.isNotBlank() }?.let { return it }
         val episode = resource.optString("episode").trim()
-        if (episode.isBlank()) return null
+        if (episode.isBlank() || episode.toIntOrNull()?.let { it <= 0 } == true) return null
         val season = seasonForResource(resource) ?: 0
         val episodeNumber = episode.toIntOrNull()
         return when {

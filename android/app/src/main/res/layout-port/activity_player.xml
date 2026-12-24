@@ -279,9 +279,9 @@
                     android:orientation="horizontal">
 
                     <TextView
-                        android:layout_width="0dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
+                        android:layout_marginEnd="12dp"
                         android:fontFamily="sans-serif-medium"
                         android:text="选集"
                         android:textColor="#FFFFFFFF"
@@ -291,27 +291,26 @@
                         android:id="@+id/portrait_episode_summary"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
                         android:textColor="#8FFFFFFF"
-                        android:textSize="13sp" />
+                        android:textSize="14sp" />
+
+                    <Space
+                        android:layout_width="0dp"
+                        android:layout_height="0dp"
+                        android:layout_weight="1" />
+
+                    <ImageButton
+                        android:id="@+id/portrait_episode_layout"
+                        android:layout_width="44dp"
+                        android:layout_height="40dp"
+                        android:layout_marginStart="4dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:padding="10dp"
+                        android:scaleType="fitCenter"
+                        android:tint="#D9FFFFFF" />
                 </LinearLayout>
-
-                <HorizontalScrollView
-                    android:id="@+id/portrait_season_scroll"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:clipToPadding="false"
-                    android:fillViewport="false"
-                    android:overScrollMode="never"
-                    android:scrollbars="none"
-                    android:visibility="gone">
-
-                    <LinearLayout
-                        android:id="@+id/portrait_season_tabs"
-                        android:layout_width="wrap_content"
-                        android:layout_height="match_parent"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal" />
-                </HorizontalScrollView>
 
                 <ScrollView
                     android:layout_width="match_parent"
@@ -327,7 +326,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:alignmentMode="alignMargins"
-                        android:columnCount="5"
+                        android:columnCount="6"
                         android:orientation="horizontal"
                         android:useDefaultMargins="false" />
                 </ScrollView>

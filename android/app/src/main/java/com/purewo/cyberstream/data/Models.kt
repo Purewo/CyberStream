@@ -71,6 +71,8 @@ data class Movie(
     val ratingText get() = if (rating > 0) String.format(Locale.US, "%.1f", rating) else null
 }
 
+private val VIDEO_EXTENSION = Regex("""\.(mkv|mp4|m4v|avi|mov|wmv|flv|webm|ts|m2ts|mpg|mpeg|rmvb|iso|strm)$""", RegexOption.IGNORE_CASE)
+
 /** 保留后端原始 JSON，供播放会话构造读取完整字段。 */
 class Resource(val json: JSONObject) {
     private val info = json.obj("resource_info")
@@ -83,7 +85,23 @@ class Resource(val json: JSONObject) {
     val title = display?.text("title") ?: file?.text("filename") ?: json.text("display_label")
         ?: json.text("filename") ?: "资源 $id"
     val season = json.int("season") ?: display?.int("season")
+    /** 后端的集号，只用于分组和排序。花絮等内容会编成 0 或负数，显示时用 [episodeNumber]。 */
     val episode = display?.int("episode") ?: json.int("episode")
+    val episodeNumber = episode?.takeIf { it > 0 }
+
+    /**
+     * 代替集号显示的名字：用户自己起的集名，或没有正常集号时的文件标题。
+     * 后端给没有标题的文件也会生成一个，与网页端一样不算集名。
+     */
+    val episodeTitle: String? = run {
+        val label = display?.text("episode_label")?.trim()
+        val real = display?.text("title")?.trim()?.takeIf { it.isNotEmpty() && it != label }
+        real?.takeIf { display?.flag("has_manual_metadata") == true && it != file?.text("filename") && it != json.text("filename") }
+            ?: if (episode != null && episodeNumber == null) (real ?: filename ?: title).replace(VIDEO_EXTENSION, "") else null
+    }
+
+    /** 有集名时只用集名，否则是「第 N 集」。电影为空。 */
+    val episodeName = episodeTitle ?: episodeNumber?.let { "第 $it 集" }
     val sizeBytes = (json.number("size_bytes") ?: file?.number("size_bytes"))?.toLong()
     val sourceId = json.int("source_id") ?: file?.obj("storage_source")?.int("id")
     val sourceName = file?.obj("storage_source")?.text("name") ?: json.text("source_name")

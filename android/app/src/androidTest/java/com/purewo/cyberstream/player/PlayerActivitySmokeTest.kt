@@ -614,12 +614,13 @@ class PlayerActivitySmokeTest {
         try {
             waitUntilReady(activity)
             forcePortrait(activity)
-            val tabs = activity.findViewById<LinearLayout>(R.id.portrait_season_tabs)
+            val season = activity.findViewById<TextView>(R.id.portrait_episode_summary)
             val grid = activity.findViewById<GridLayout>(R.id.portrait_episode_grid)
-            assertEquals(2, tabs.childCount)
-            assertEquals("同集备用片源不能被算成第三集", 2, grid.childCount)
+            assertTrue("${season.text}", season.text.startsWith("第 1 季") && season.isClickable)
+            val cells = (0 until grid.childCount).map(grid::getChildAt).filterIsInstance<Button>()
+            assertEquals("同集备用片源不能被算成第三集", 2, cells.size)
 
-            instrumentation.runOnMainSync { (grid.getChildAt(0) as Button).performClick() }
+            instrumentation.runOnMainSync { cells[0].performClick() }
             val panelItems = activity.findViewById<LinearLayout>(R.id.side_panel_items)
             assertEquals("第一集应在二级面板中展示两个独立片源", 2, panelItems.childCount)
             instrumentation.runOnMainSync { activity.findViewById<View>(R.id.side_panel_close).performClick() }

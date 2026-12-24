@@ -51,12 +51,13 @@ fun remainingLabel(data: UserData): String {
     return if (minutes >= 60) "剩余 ${minutes / 60} 小时 ${minutes % 60} 分" else "剩余 $minutes 分钟"
 }
 
-fun episodeLabel(season: Int?, episode: Int?): String? = when {
-    season != null && episode != null -> if (season == 0) "特别篇 第 $episode 集" else "第 $season 季 第 $episode 集"
-    episode != null -> "第 $episode 集"
-    season != null -> if (season == 0) "特别篇" else "第 $season 季"
-    else -> null
-}
+/** 集号为 0 或负数的是花絮等内容，不显示集号。 */
+fun episodeLabel(season: Int?, episode: Int?): String? = listOfNotNull(
+    season?.let { if (it == 0) "特别篇" else "第 $it 季" }, episode?.takeIf { it > 0 }?.let { "第 $it 集" },
+).joinToString(" ").ifEmpty { null }
+
+/** 按钮里空间有限，集名过长时截短，保证后面的进度可见。 */
+fun shortName(name: String, max: Int = 9): String = if (name.length <= max) name else name.take(max - 1) + "…"
 
 /** 卡片副标题：年份与首个类型。 */
 fun cardSubtitle(movie: Movie): String =

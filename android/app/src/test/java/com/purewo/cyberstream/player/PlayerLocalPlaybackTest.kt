@@ -9,6 +9,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.media3.common.util.UnstableApi
@@ -137,6 +138,101 @@ class PlayerLocalPlaybackTest {
         idle()
         assertEquals("e2b", activity.currentResourceIdForTesting())
         assertTrue(activity.playingLocalForTesting())
+    }
+
+    private fun longSeason() = (1..40).map { n ->
+        resource("e$n", n, null).apply {
+            mapOf(3 to "雪山之巅", 4 to "从两极到赤道，一路追随太阳的旅程")[n]?.let { put("episodeTitle", it) }
+        }
+    }.toTypedArray()
+
+    private fun cells(grid: GridLayout) = (0 until grid.childCount).map(grid::getChildAt).filter { it.isClickable }
+
+    private fun layout(activity: PlayerActivity) {
+        repeat(2) {
+            idle()
+            val view = activity.window.decorView
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(view.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(view.height, View.MeasureSpec.EXACTLY),
+            )
+            view.layout(0, 0, view.width, view.height)
+        }
+    }
+
+    @Test
+    fun episodePanelSwitchesBetweenGridAndList() {
+        val activity = launch("series", "e2", *longSeason())
+        allowCellular(activity)
+        activity.findViewById<View>(R.id.source_button).performClick()
+        layout(activity)
+        val items = activity.findViewById<LinearLayout>(R.id.side_panel_items)
+        fun grid() = items.getChildAt(items.childCount - 1) as GridLayout
+        assertEquals(30, cells(grid()).size)
+        screenshot(activity, "30-player-episodes-grid")
+        val cells = cells(grid())
+        assertEquals("第 2 集，正在播放", cells[1].contentDescription)
+        assertTrue("${cells[0].width} ${cells[2].width}", cells[2].width > cells[0].width * 2.5f)
+        activity.findViewById<View>(R.id.panel_episode_layout).performClick()
+        layout(activity)
+        screenshot(activity, "30-player-episodes-list")
+        val lines = cells(grid())
+        assertEquals(30, lines.size)
+        assertTrue("${lines[0].width} ${grid().width}", lines[0].width > grid().width * 0.95f)
+        lines[4].performClick()
+        idle()
+        assertEquals("e5", activity.currentResourceIdForTesting())
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-port-xhdpi")
+    fun portraitEpisodesSwitchBetweenGridAndList() {
+        val activity = launch("series", "e35", *longSeason())
+        allowCellular(activity)
+        layout(activity)
+        val grid = activity.findViewById<GridLayout>(R.id.portrait_episode_grid)
+        // 打开时停在正在播放的那一段。
+        assertEquals("第 31 集", cells(grid)[0].contentDescription)
+        assertEquals("共 40 集", activity.findViewById<TextView>(R.id.portrait_episode_summary).text.toString())
+        val ranges = (0 until grid.childCount).map(grid::getChildAt).filterIsInstance<ViewGroup>().first().getChildAt(0) as ViewGroup
+        ranges.getChildAt(0).performClick()
+        layout(activity)
+        screenshot(activity, "31-player-portrait-episodes-grid")
+        assertEquals(30, cells(grid).size)
+        activity.findViewById<View>(R.id.portrait_episode_layout).performClick()
+        layout(activity)
+        screenshot(activity, "31-player-portrait-episodes-list")
+        cells(grid)[2].performClick()
+        idle()
+        assertEquals("e3", activity.currentResourceIdForTesting())
+    }
+
+    @Test
+    fun seasonsOpenAsAListAndCustomNamesReplaceNumbers() {
+        val extra = resource("sp", -1, null).put("season", 1).put("episodeTitle", "幕后花絮")
+        val other = resource("s2", 1, null).put("season", 2)
+        val activity = launch("series", "e2", extra, *longSeason(), other)
+        allowCellular(activity)
+        assertEquals("夜航星 · S01E02", activity.findViewById<TextView>(R.id.player_title).text.toString())
+        activity.findViewById<View>(R.id.source_button).performClick()
+        layout(activity)
+        val items = activity.findViewById<LinearLayout>(R.id.side_panel_items)
+        fun grid() = items.getChildAt(items.childCount - 1) as GridLayout
+        assertEquals("幕后花絮", (cells(grid())[0] as Button).text.toString())
+        assertEquals("雪山之巅", (cells(grid())[3] as Button).text.toString())
+        activity.findViewById<View>(R.id.panel_season).performClick()
+        layout(activity)
+        screenshot(activity, "30-player-seasons")
+        assertEquals(listOf("切换到第 1 季", "切换到第 2 季"), cells(grid()).map { it.contentDescription })
+        cells(grid())[1].performClick()
+        layout(activity)
+        assertEquals(1, cells(grid()).size)
+        activity.findViewById<View>(R.id.panel_season).performClick()
+        cells(grid())[0].performClick()
+        layout(activity)
+        screenshot(activity, "30-player-episodes-named")
+        cells(grid())[0].performClick()
+        idle()
+        assertEquals("夜航星 · 幕后花絮", activity.findViewById<TextView>(R.id.player_title).text.toString())
     }
 
     @Test

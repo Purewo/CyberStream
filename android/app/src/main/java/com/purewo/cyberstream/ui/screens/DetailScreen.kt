@@ -66,7 +66,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -134,6 +133,7 @@ import com.purewo.cyberstream.ui.icon
 import com.purewo.cyberstream.ui.rememberDownloadActions
 import com.purewo.cyberstream.ui.safeSides
 import com.purewo.cyberstream.ui.specPills
+import com.purewo.cyberstream.ui.shortName
 import com.purewo.cyberstream.ui.summaryPills
 import com.purewo.cyberstream.ui.theme.SpecColors
 import com.purewo.cyberstream.ui.theme.SpecKind
@@ -350,6 +350,8 @@ private fun DetailContent(
             else -> downloadActions.toggle(existing)
         }
     }
+    val episodes = if (group == null) emptyList() else rows.map { Episode(it, history, resume?.resource?.id, downloads, play) }
+    val picker = rememberEpisodePicker(state.season, episodes)
     val onPlayMain = { target?.let { play(it, resume?.data?.progressSec ?: 0.0, false) } ?: Unit }
 
     // 竖屏操作区：主按钮独占一行，下方是无边框工具栏。横屏使用 WideActions。
@@ -361,7 +363,7 @@ private fun DetailContent(
                 PrimaryButton(
                     when {
                         resume != null -> "继续播放 " + listOfNotNull(
-                            resume.resource.episode?.takeIf { group != null }?.let { "第 $it 集" }, formatTime(resume.data.progressSec),
+                            resume.resource.episodeName?.takeIf { group != null }?.let(::shortName), formatTime(resume.data.progressSec),
                         ).joinToString(" · ")
                         state.loading -> "正在加载资源"
                         target == null -> "暂无可播放资源"
@@ -391,17 +393,17 @@ private fun DetailContent(
     }
     if (LocalWide.current) {
         WideDetail(
-            movie, posters, group?.displayTitle, resume?.data?.durationSec, specPills(target), overview, state, rows, actions, viewModel,
+            movie, posters, group?.displayTitle, resume?.data?.durationSec, specPills(target), overview, state, picker, if (group == null) rows else emptyList(), actions, viewModel,
             actionArea = {
                 WideActions(
-                    resume = resume?.data, episode = resume?.resource?.episode?.takeIf { group != null }, loading = state.loading,
+                    resume = resume?.data, episode = resume?.resource?.episodeName?.takeIf { group != null }?.let(::shortName), loading = state.loading,
                     playable = target != null, downloadable = downloadable.isNotEmpty(), summary = summary, state = state,
                     onPlay = onPlayMain, onRestart = { first?.let { play(it, 0.0, false) } },
                     onFavorite = viewModel::toggleFavorite, onUnlock = actions::vault, onDownload = onDownload,
                     onSubtitles = { target?.let(onSubtitles) }, onAddToLibrary = onAddToLibrary,
                 )
             },
-        ) { row, isEpisode -> EpisodeItem(row, isEpisode, history, resume?.resource?.id, downloads, Modifier, play) }
+        ) { row -> SourceItem(row.resources.first(), history, resume?.resource?.id, downloads, Modifier, play) }
     } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomContentPadding(false))) {
         item("header") {
             Header(movie, posters, group?.displayTitle, resume?.data?.durationSec, specPills(target))
@@ -413,27 +415,24 @@ private fun DetailContent(
         if (overview != null) item("overview") { Overview(overview, movie.genres) }
         if (catalog != null && catalog.seasons.isNotEmpty()) {
             item("seasons") {
-                SectionTitle("选集", Modifier.padding(top = 8.dp))
-                LazyRow(
-                    Modifier.padding(bottom = 8.dp), contentPadding = PaddingValues(horizontal = PagePadding),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(catalog.seasons, key = { it.season }) {
-                        Capsule(it.displayTitle, it.season == state.season) { viewModel.selectSeason(it.season) }
-                    }
-                }
+                EpisodeHeader(picker, catalog.seasons, state.season, viewModel::selectSeason, Modifier.padding(top = 8.dp, bottom = 12.dp))
             }
+            if (picker.list) {
+                items(picker.episodes, key = { "${state.season}-${it.id}" }) {
+                    EpisodeLine(it, picker, Modifier.padding(horizontal = PagePadding, vertical = 3.dp))
+                }
+            } else item("episodes") { EpisodeGrid(picker, Modifier.padding(horizontal = PagePadding)) }
         } else if (rows.isNotEmpty()) {
             item("sources") { SectionTitle("片源版本", Modifier.padding(top = 8.dp)) }
-        }
-        items(rows, key = { "${state.season}-${it.resources.first().id}" }) { row ->
-            EpisodeItem(row, group != null, history, resume?.resource?.id, downloads, EpisodePadding, play)
+            items(rows, key = { it.resources.first().id }) {
+                SourceItem(it.resources.first(), history, resume?.resource?.id, downloads, EpisodePadding, play)
+            }
         }
         val extras = catalog?.standalone?.takeIf { catalog.seasons.isNotEmpty() }.orEmpty()
         if (extras.isNotEmpty()) {
             item("extras") { SectionTitle("其他视频", Modifier.padding(top = 8.dp)) }
             items(extras, key = { "extra-${it.id}" }) {
-                EpisodeItem(EpisodeRow(null, listOf(it)), false, history, resume?.resource?.id, downloads, EpisodePadding, play)
+                SourceItem(it, history, resume?.resource?.id, downloads, EpisodePadding, play)
             }
         }
         if (state.related.isNotEmpty()) {
@@ -469,7 +468,7 @@ private fun DownloadSheet(
     ModalBottomSheet(onDismiss, containerColor = skin.surface, contentColor = skin.textPrimary) {
         Text("选择下载内容", Modifier.padding(horizontal = 24.dp, vertical = 8.dp), fontSize = 18.sp, fontWeight = FontWeight.Bold)
         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-            items(rows.flatMap { row -> row.resources.map { row.episode to it } }, key = { it.second.id }) { (episode, resource) ->
+            items(rows.flatMap { row -> row.resources.map { (row.episode != null) to it } }, key = { it.second.id }) { (isEpisode, resource) ->
                 val item = items.firstOrNull { it.id == resource.id }
                 Column(
                     Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "下载") { onSelect(resource, item) }
@@ -478,7 +477,7 @@ private fun DownloadSheet(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).padding(end = 12.dp)) {
                             Text(
-                                episode?.let { "第 $it 集" } ?: withoutVideoCodec(resource.title) ?: resource.title,
+                                resource.episodeName?.takeIf { isEpisode } ?: withoutVideoCodec(resource.title) ?: resource.title,
                                 fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                             )
                             Text(specText(summaryPills(resource)), color = skin.textMuted, fontSize = 12.sp, maxLines = 1)
@@ -559,11 +558,13 @@ private fun WideDetail(
     pills: List<SpecPill>,
     overview: String?,
     state: DetailState,
+    picker: EpisodePicker,
+    /** 电影的多个版本，剧集为空。 */
     rows: List<EpisodeRow>,
     actions: CyberActions,
     viewModel: DetailViewModel,
     actionArea: @Composable () -> Unit,
-    episode: @Composable (EpisodeRow, Boolean) -> Unit,
+    source: @Composable (EpisodeRow) -> Unit,
 ) {
     val seasons = state.catalog?.seasons.orEmpty()
     val base = skin.background
@@ -614,23 +615,18 @@ private fun WideDetail(
             }
             if (seasons.isNotEmpty()) {
                 item("seasons", FullRow) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        WideTitle("选集")
-                        LazyRow(Modifier.weight(1f).padding(start = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(seasons, key = { it.season }) {
-                                Capsule(it.displayTitle, it.season == state.season) { viewModel.selectSeason(it.season) }
-                            }
-                        }
-                    }
+                    EpisodeHeader(picker, seasons, state.season, viewModel::selectSeason, Modifier.padding(top = 10.dp), PaddingValues(0.dp))
                 }
+                if (picker.list) items(picker.episodes, key = { "${state.season}-${it.id}" }) { EpisodeLine(it, picker) }
+                else item("episodes", FullRow) { EpisodeGrid(picker) }
             } else if (rows.isNotEmpty()) {
                 item("sources", FullRow) { WideTitle("片源版本") }
+                items(rows, key = { it.resources.first().id }) { source(it) }
             }
-            items(rows, key = { "${state.season}-${it.resources.first().id}" }) { episode(it, seasons.isNotEmpty()) }
             val extras = state.catalog?.standalone?.takeIf { seasons.isNotEmpty() }.orEmpty()
             if (extras.isNotEmpty()) {
                 item("extras", FullRow) { WideTitle("其他视频") }
-                items(extras, key = { "extra-${it.id}" }) { episode(EpisodeRow(null, listOf(it)), false) }
+                items(extras, key = { "extra-${it.id}" }) { source(EpisodeRow(null, listOf(it))) }
             }
             if (state.related.isNotEmpty()) {
                 item("related", FullRow) {
@@ -651,7 +647,7 @@ private fun WideDetail(
 @Composable
 private fun WideActions(
     resume: UserData?,
-    episode: Int?,
+    episode: String?,
     loading: Boolean,
     playable: Boolean,
     downloadable: Boolean,
@@ -675,7 +671,7 @@ private fun WideActions(
             ) {
                 WideButton(
                     when {
-                        resume != null -> listOfNotNull("继续播放", episode?.takeIf { roomy }?.let { "第 $it 集" }).joinToString(" ")
+                        resume != null -> listOfNotNull("继续播放", episode?.takeIf { roomy }).joinToString(" ")
                         loading -> "正在加载资源"
                         playable -> "立即播放"
                         else -> "暂无可播放资源"
@@ -804,7 +800,7 @@ private fun Pill(text: String, colors: SpecColors, weight: FontWeight = FontWeig
 
 /** 与胶囊同色的单行规格文字。 */
 @Composable
-private fun specText(pills: List<SpecPill>) = buildAnnotatedString {
+internal fun specText(pills: List<SpecPill>) = buildAnnotatedString {
     pills.forEachIndexed { index, pill ->
         if (index > 0) append(" · ")
         withStyle(SpanStyle(color = skin.specColors(pill.kind).content)) { append(pill.text) }
@@ -848,43 +844,34 @@ private fun Overview(
 
 private val EpisodePadding = Modifier.padding(horizontal = PagePadding, vertical = 4.dp)
 
+/** 电影的一个版本，或剧集里不属于任何一季的视频。 */
 @Composable
-private fun EpisodeItem(
-    row: EpisodeRow,
-    isEpisode: Boolean,
+private fun SourceItem(
+    resource: Resource,
     history: List<HistoryItem>,
     currentId: String?,
     downloads: List<DownloadItem>,
     modifier: Modifier,
     onPlay: (Resource, Double, Boolean) -> Unit,
 ) {
-    val ids = row.resources.map { it.id }
-    val watched = history.firstOrNull { it.resourceId in ids }
-    val resource = row.resources.firstOrNull { it.id == watched?.resourceId } ?: row.resources.first()
-    val active = currentId in ids
+    val watched = history.firstOrNull { it.resourceId == resource.id }?.data
+    val active = currentId == resource.id
     val shape = RoundedCornerShape(skin.cardRadius)
-    val download = downloads.filter { it.id in ids }.let { own -> own.firstOrNull { it.completed } ?: own.firstOrNull() }
-    fun start(item: Resource, exact: Boolean) =
-        onPlay(item, watched?.data?.takeIf { it.resumable && watched.resourceId == item.id }?.progressSec ?: 0.0, exact)
     Column(
         modifier.fillMaxWidth().clip(shape).background(skin.surface)
             .border(1.dp, if (active) skin.highlightBorder else skin.border, shape)
-            .clickable(role = Role.Button, onClickLabel = "播放") { start(resource, exact = !isEpisode) }.padding(12.dp),
+            .clickable(role = Role.Button, onClickLabel = "播放") {
+                onPlay(resource, watched?.takeIf { it.resumable }?.progressSec ?: 0.0, true)
+            }.padding(12.dp),
     ) {
         Row(Modifier.heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (isEpisode && row.episode != null) {
-                Text(
-                    "${row.episode}", Modifier.width(40.dp), color = if (active) skin.primary else skin.textSecondary,
-                    fontSize = 19.sp, fontWeight = FontWeight.Bold,
-                )
-            }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (isEpisode && row.episode != null) "第 ${row.episode} 集" else withoutVideoCodec(resource.title) ?: resource.title,
+                    withoutVideoCodec(resource.title) ?: resource.title,
                     color = if (active) skin.primary else skin.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
-                val detail = if (row.resources.size > 1) AnnotatedString("${row.resources.size} 个片源") else specText(summaryPills(resource))
+                val detail = specText(summaryPills(resource))
                 if (detail.isNotEmpty()) {
                     Text(
                         detail, Modifier.padding(top = 2.dp), color = skin.textMuted, fontSize = 12.sp,
@@ -892,18 +879,12 @@ private fun EpisodeItem(
                     )
                 }
             }
-            download?.let { Text(downloadLabel(it), Modifier.padding(horizontal = 8.dp), color = skin.primary, fontSize = 11.sp) }
+            downloads.firstOrNull { it.id == resource.id }?.let {
+                Text(downloadLabel(it), Modifier.padding(horizontal = 8.dp), color = skin.primary, fontSize = 11.sp)
+            }
             Icon(Icons.Filled.PlayArrow, null, tint = if (active) skin.primary else skin.textMuted)
         }
-        if (row.resources.size > 1) {
-            LazyRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(row.resources, key = { it.id }) { source ->
-                    val label = summaryPills(source).joinToString(" · ") { it.text }
-                    Capsule(label.ifEmpty { "片源" }, source.id == currentId) { start(source, exact = true) }
-                }
-            }
-        }
-        watched?.data?.takeIf { it.progressSec > 5 }?.let { ProgressLine(it.fraction, Modifier.padding(top = 8.dp)) }
+        watched?.takeIf { it.progressSec > 5 }?.let { ProgressLine(it.fraction, Modifier.padding(top = 8.dp)) }
     }
 }
 

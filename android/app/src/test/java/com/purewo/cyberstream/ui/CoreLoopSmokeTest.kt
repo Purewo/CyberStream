@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.longClick
@@ -47,6 +48,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
@@ -117,6 +119,8 @@ class CoreLoopSmokeTest {
     @Volatile private var signedIn = false
     @Volatile private var role = "user"
     @Volatile private var bound = false
+    /** 非空时代替默认的两季三集。 */
+    @Volatile private var longSeason = false
     @Volatile private var reachable = false
     @Volatile private var scanned = false
     private val added: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -212,6 +216,16 @@ class CoreLoopSmokeTest {
             path == "/v1/resources/e3/external-playback" -> """{"subtitles":{"supported":false,"default_subtitle_id":null,"items":[]}}"""
             path.endsWith("/external-playback") ->
                 """{"subtitles":{"supported":true,"default_subtitle_id":"s1","items":[{"id":"s1","label":"简体中文","format":"ass"}]}}"""
+            path.endsWith("/resources") && longSeason -> {
+                val items = (1..40).joinToString(",") { n ->
+                    val title = mapOf(3 to "雪山之巅", 4 to "从两极到赤道，一路追随太阳的旅程", 8 to "深海")[n]
+                    val display = title?.let { """"display":{"title":"$it","episode_label":"S01E%02d","has_manual_metadata":true},""".format(n) }.orEmpty()
+                    val tech = if (n == 5) """{"video_resolution_label":"1080P"}""" else technical
+                    """{"id":"e$n","season":1,"episode":$n,"size_bytes":${19_000_000_000 + n * 70_000_000L},"resource_info":{$display"technical":$tech}}"""
+                }
+                """{"items":[{"id":"sp","season":1,"episode":-1,"size_bytes":900000000,"resource_info":{"display":{"title":"S01E-1","episode_label":"S01E-1","has_manual_metadata":false},"file":{"filename":"幕后花絮.mkv"}}},$items,{"id":"e6b","season":1,"episode":6,"size_bytes":4000000000}],
+                "groups":{"seasons":[{"season":1,"display_title":"第 1 季","resource_ids":["sp",${(1..40).joinToString(",") { "\"e$it\"" }},"e6b"]}]}}"""
+            }
             path.endsWith("/resources") ->
                 """{"items":[{"id":"e1","season":1,"episode":1,"size_bytes":19756849562,"resource_info":{"technical":$technical}},{"id":"e2","season":1,"episode":2,"size_bytes":19756849562,"resource_info":{"technical":$technical}},
                 {"id":"e3","season":2,"episode":1}],
@@ -432,6 +446,8 @@ class CoreLoopSmokeTest {
         assertTrue(poster.right < resume.left && poster.top >= dp(60))
 
         val list = pageList()
+        list.performScrollToNode(hasContentDescription("方格选集"))
+        compose.onNodeWithContentDescription("列表选集").performClick()
         list.performScrollToNode(hasText("第 2 集") and hasClickAction())
         compose.waitForIdle()
         screenshot("$prefix-detail-episodes")
@@ -439,8 +455,9 @@ class CoreLoopSmokeTest {
         assertEquals(episodes[0].top, episodes[1].top, 1f)
         assertEquals((root.width - dp(32) - dp(10) * (columns - 1)) / columns, episodes[0].width, 2f)
 
-        list.performScrollToNode(hasText("第 2 季"))
-        compose.onNodeWithText("第 2 季").performClick()
+        list.performScrollToNode(hasContentDescription("方格选集"))
+        screenshot("$prefix-detail-episode-cells")
+        chooseSeason("第 2 季")
         // 海报滚出屏幕时不加载，滚回后应换成当前季的海报。
         list.performScrollToNode(hasTestTag("detail-poster"))
         awaitRequest { "/image/season2" in it }
@@ -668,7 +685,7 @@ class CoreLoopSmokeTest {
         awaitRequest { "/image/season1" in it }
 
         // 切季后海报、主按钮和字幕都跟随当前季。
-        compose.onNodeWithText("第 2 季").performClick()
+        chooseSeason("第 2 季")
         awaitRequest { "/image/season2" in it }
         awaitText("立即播放").assertIsDisplayed()
         // 没有续播进度时，主按钮独占一行。
@@ -679,7 +696,7 @@ class CoreLoopSmokeTest {
         compose.onNodeWithText("字幕").performClick()
         awaitText("没有外挂字幕").assertIsDisplayed()
         assertTrue(requests.any { it == "GET /v1/resources/e3/external-playback" })
-        compose.onAllNodesWithText("第 1 季").onLast().performClick()
+        chooseSeason("第 1 季")
         awaitText("继续播放 第 2 集 · 21:00")
         compose.onNodeWithText("字幕").performClick()
         awaitText("简体中文")
@@ -1048,6 +1065,61 @@ class CoreLoopSmokeTest {
         awaitText("家里的 NAS")
         assertEquals(1, requests.count { it.endsWith("/qr/start") })
     }
+
+    /** 打开季的下拉列表再选择。 */
+    private fun chooseSeason(name: String) {
+        compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.DropdownList)).performClick()
+        compose.waitForIdle()
+        screenshot("28-season-menu")
+        compose.onAllNodes(hasText(name) and hasClickAction()).onLast().performClick()
+        compose.waitForIdle()
+    }
+
+    private fun checkEpisodes(prefix: String, open: () -> Triple<AppContainer, AppViewModel, PlaybackViewModel>) {
+        longSeason = true
+        val (container, _, playback) = open()
+        runBlocking { container.settings.setSkin("neon") }
+        val list = pageList()
+        val cell = { name: String -> hasContentDescription(name) and hasClickAction() }
+        list.performScrollToNode(hasContentDescription("方格选集"))
+        list.performTouchInput { swipeUp(centerY, centerY - 130.dp.toPx(), 600) }
+        compose.waitForIdle()
+        screenshot("$prefix-episodes-grid")
+        // 只有一季时不再显示分季按钮。
+        compose.onNode(hasText("第 1 季") and hasClickAction()).assertDoesNotExist()
+        compose.onNodeWithText("共 41 集").assertExists()
+        compose.onAllNodes(hasText("-1", substring = true)).assertCountEquals(0)
+        compose.onNode(cell("幕后花絮")).assertExists()
+        val plain = compose.onNode(cell("第 1 集")).bounds()
+        val titled = compose.onNode(cell("雪山之巅")).bounds()
+        assertTrue("$plain $titled", titled.width > plain.width * 2.5f)
+        compose.onNode(cell("第 31 集")).assertDoesNotExist()
+        compose.onNodeWithText("30–40").performClick()
+        compose.onNode(cell("第 31 集")).assertExists()
+        compose.onNodeWithText("1–29").performClick()
+        compose.onNode(cell("第 1 集")).assertExists()
+
+        compose.onNodeWithContentDescription("列表选集").performClick()
+        compose.waitForIdle()
+        screenshot("$prefix-episodes-list")
+        // 多数集相同的规格不重复，不同的才写出来。
+        compose.onAllNodes(hasText("REMUX", substring = true) and hasClickAction()).assertCountEquals(0)
+        list.performScrollToNode(hasText("1080P", substring = true) and hasClickAction())
+        list.performScrollToNode(hasText("2 个片源"))
+        compose.onNodeWithText("2 个片源").performClick()
+        awaitText("第 6 集")
+        compose.waitForIdle()
+        screenshot("$prefix-episodes-sources")
+        compose.onNodeWithText("3.7 GB", substring = true).performClick()
+        compose.waitUntil(15_000) { compose.waitForIdle(); playback.launches.tryReceive().isSuccess }
+    }
+
+    @Test
+    fun episodesSwitchBetweenGridAndList() = checkEpisodes("28-phone") { openDetail() }
+
+    @Test
+    @Config(qualifiers = "w800dp-h360dp-land-xhdpi")
+    fun wideEpisodesSwitchBetweenGridAndList() = checkEpisodes("29-wide") { openWideDetail("继续播放 第 2 集") }
 
     private fun state(value: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, value)
     private fun hasAnyState() = SemanticsMatcher.keyIsDefined(SemanticsProperties.StateDescription)

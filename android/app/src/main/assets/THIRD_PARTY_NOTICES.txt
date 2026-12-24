@@ -23,6 +23,15 @@ No FFmpeg encoder, muxer, network protocol, GPL component, or non-free
 component is enabled. Reproducible build details are recorded in
 android/FFMPEG_BUILD.md and android/native/vc1 in the CyberStream frontend source tree.
 
+Orbitron font
+-------------
+
+Copyright 2018 The Orbitron Project Authors
+(https://github.com/theleagueof/orbitron). Licensed under the SIL Open Font
+License, Version 1.1:
+
+  licenses/Orbitron-OFL-1.1.txt
+
 AndroidX Media3 FFmpeg decoder module 1.10.1
 --------------------------------------------
 

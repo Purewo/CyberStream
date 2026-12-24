@@ -40,7 +40,7 @@ data class DownloadItem(
     val subtitles: List<JSONObject> = emptyList(),
 ) {
     val id get() = resource.id
-    val displayTitle get() = listOfNotNull(movie.title, episodeLabel(resource.season, resource.episode)).joinToString(" · ")
+    val displayTitle get() = listOfNotNull(movie.title, resource.episodeTitle ?: episodeLabel(resource.season, resource.episode)).joinToString(" · ")
     val active get() = status == DownloadStatus.Queued || status == DownloadStatus.Running
     val completed get() = status == DownloadStatus.Completed
 
