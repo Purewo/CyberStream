@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -84,6 +85,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowStatFs
+import androidx.compose.ui.test.assertIsNotEnabled
 import okio.Buffer
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performScrollTo
@@ -115,6 +117,9 @@ class CoreLoopSmokeTest {
     @Volatile private var signedIn = false
     @Volatile private var role = "user"
     @Volatile private var bound = false
+    @Volatile private var reachable = false
+    @Volatile private var scanned = false
+    private val added: MutableList<String> = Collections.synchronizedList(mutableListOf())
     @Volatile private var watched = true
     @Volatile private var online = true
     @Volatile private var unlocked = false
@@ -146,6 +151,23 @@ class CoreLoopSmokeTest {
                     .build()
             }
             if (request.method == "POST" && path == "/v1/libraries/lib/sources") bound = true
+            if (path == "/v1/storage/preview" && !reachable) {
+                return@Interceptor builder.code(400)
+                    .body("""{"code":40015,"msg":"Invalid preview path","data":null}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            if (path.endsWith("/movie-memberships")) {
+                val body = Buffer().also(requireNotNull(request.body)::writeTo).readUtf8()
+                added += JSONObject(body).getJSONArray("movie_ids").toString()
+            }
+            // 选片页一次取 100 部，用来标记已在专辑中的影片。
+            if (path == "/v1/libraries/lib/movies" && request.url.queryParameter("page_size") == "100") {
+                val items = listOf(movie("m0", "夜航星", "4K"), movie("m1", "霓虹之下", "HD")).joinToString(",")
+                return@Interceptor builder.body(
+                    """{"code":200,"msg":"ok","data":{"items":[$items],"pagination":{"current_page":1,"total_pages":1}}}"""
+                        .toResponseBody("application/json".toMediaType()),
+                ).build()
+            }
             builder.body("""{"code":200,"msg":"ok","data":${data(path)}}""".toResponseBody("application/json".toMediaType())).build()
         }
     }
@@ -207,8 +229,14 @@ class CoreLoopSmokeTest {
                 """{"id":"lib","name":"周末片单","description":"","sources":[$source]}"""
             }
             path == "/v1/libraries/lib/sources" || path == "/v1/libraries/lib/scan" -> "{}"
+            path == "/v1/storage/preview" -> PREVIEW
+            path == "/v1/storage/provider-types" -> """[{"type":"quarktv"},{"type":"webdav"},{"type":"smb"},{"type":"unknown"}]"""
+            path == "/v1/storage/managed/quarktv/qr/start" ->
+                """{"auth_state":"qr_pending","qr_code_data_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==","source":{"id":9}}"""
+            path == "/v1/storage/managed/quarktv/qr/poll" -> if (scanned) """{"authenticated":true,"auth_state":"ready"}"""
+                else """{"authenticated":false,"auth_state":"qr_pending","pending_reason":"waiting_for_confirm"}"""
             path == "/v1/storage/sources" && role == "admin" -> """[{"id":2,"name":"家里的 NAS","type":"webdav","display_name":"WebDAV"}]"""
-            path == "/v1/storage/sources/2/browse" -> """{"current_path":"/","items":[{"name":"动画","path":"/动画","type":"dir"}]}"""
+            path.startsWith("/v1/storage/sources/") && path.endsWith("/browse") -> PREVIEW
             path.startsWith("/v1/storage") -> "[]"
             path == "/v1/movies" || path.endsWith("/lib/movies") -> """{"items":[$list],"pagination":{"current_page":1,"total_pages":1}}"""
             else -> movie(
@@ -865,7 +893,7 @@ class CoreLoopSmokeTest {
         tab("专辑")
         awaitText("周末片单").performClick()
         compose.onNodeWithContentDescription("返回").assertIsDisplayed()
-        compose.onNodeWithContentDescription("专辑设置").assertDoesNotExist()
+        compose.onNodeWithContentDescription("更多操作").assertDoesNotExist()
         compose.onNodeWithContentDescription("返回").performClick()
         awaitText("周末片单")
         compose.onNodeWithContentDescription("新建专辑").assertDoesNotExist()
@@ -879,11 +907,13 @@ class CoreLoopSmokeTest {
         awaitText("周末片单")
         compose.onNodeWithContentDescription("新建专辑").assertIsDisplayed()
         compose.onNodeWithText("周末片单").performClick()
-        compose.onNodeWithContentDescription("专辑设置").performClick()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        awaitText("专辑设置").performClick()
         awaitText("添加目录").performClick()
         awaitText("家里的 NAS").performClick()
         awaitText("动画").performClick()
         awaitText("当前目录：/动画")
+        awaitText("第一集.mkv")
         awaitRequest { it.startsWith("GET /v1/storage/sources/2/browse") && "%E5%8A%A8%E7%94%BB" in it }
         screenshot("album-folder")
         compose.onNodeWithText("选择当前目录").performClick()
@@ -912,4 +942,116 @@ class CoreLoopSmokeTest {
         awaitText("周末片单").performClick()
         awaitRequest { it == "POST /v1/libraries/lib/movie-memberships" }
     }
+
+    @Test
+    fun administratorPicksSeveralMoviesFromTheLibrary() {
+        role = "admin"
+        openHome()
+        tab("专辑")
+        awaitText("周末片单").performClick()
+        compose.onNodeWithContentDescription("添加影片").performClick()
+        awaitText("点选海报，长按查看详情")
+        fun poster(title: String) = compose.onNode(hasContentDescription(title) and hasAnyState())
+        // 前两部已在专辑中，点击无效。
+        compose.waitUntil(15_000) { compose.onAllNodes(state("已在专辑中")).fetchSemanticsNodes().size == 2 }
+        poster("夜航星").performClick()
+        compose.onNodeWithText("加入专辑").assertIsNotEnabled()
+
+        poster("回声海岸").performClick()
+        poster("零号档案").performClick()
+        awaitText("加入 2 部")
+        screenshot("album-picker")
+        // 换关键词后仍保留已选，输入停顿后才搜索。
+        compose.onNode(hasSetTextAction()).performTextInput("风暴")
+        awaitRequest { it.startsWith("GET /v1/movies?page=1") && "keyword=%E9%A3%8E%E6%9A%B4" in it }
+        awaitText("加入 2 部")
+        compose.waitUntil(15_000) { compose.onAllNodes(state("已选择")).fetchSemanticsNodes().size == 2 }
+        poster("零号档案").performClick()
+        awaitText("加入 1 部")
+        awaitText("查看已选").performClick()
+        compose.onNodeWithContentDescription("零号档案").assertDoesNotExist()
+        awaitText("加入 1 部").performClick()
+        awaitRequest { it == "POST /v1/libraries/lib/movie-memberships" }
+        assertEquals(listOf("""["m2"]"""), added)
+        compose.onNodeWithContentDescription("更多操作").assertIsDisplayed()
+    }
+
+    @Test
+    fun administratorRemovesMoviesFromAnAlbum() {
+        role = "admin"
+        openHome()
+        tab("专辑")
+        awaitText("周末片单").performClick()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        awaitText("移除影片").performClick()
+        awaitText("选择要移除的影片")
+        compose.onNodeWithText("移除").assertIsNotEnabled()
+        compose.onNodeWithText("取消").performClick()
+        // 长按直接进入多选，并选中当前影片。
+        compose.onNodeWithContentDescription("夜航星").performTouchInput { longClick() }
+        awaitText("移除 1 部")
+        compose.onNodeWithContentDescription("霓虹之下").performClick()
+        awaitText("移除 2 部")
+        screenshot("album-remove")
+        compose.onNodeWithText("移除 2 部").performClick()
+        awaitText("只从这个专辑中移除", substring = true)
+        assertTrue(added.isEmpty())
+        compose.onNodeWithText("移除").performClick()
+        awaitRequest { it == "POST /v1/libraries/lib/movie-memberships" }
+        assertEquals(listOf("""["m0","m1"]"""), added)
+        awaitText("周末片单").assertIsDisplayed()
+        compose.onNodeWithContentDescription("更多操作").assertIsDisplayed()
+    }
+
+    @Test
+    fun administratorAddsStorage() {
+        role = "admin"
+        openHome()
+        tab("我的")
+        awaitText("资源库").performScrollTo().performClick()
+        awaitText("家里的 NAS")
+        compose.onNodeWithContentDescription("添加资源库").performClick()
+        awaitText("夸克网盘 TV 版")
+        screenshot("storage-kinds")
+        compose.onNodeWithText("WebDAV").performClick()
+        awaitText("连接并预览目录").performClick()
+        awaitText("请填写访问地址")
+        compose.onNode(hasSetTextAction() and hasText("访问地址")).performTextInput("http://192.168.1.10:5005/dav")
+        compose.onNodeWithText("连接并预览目录").performClick()
+        awaitText("连接失败", substring = true)
+        assertTrue(requests.none { it == "POST /v1/storage/sources" })
+        screenshot("storage-form")
+        reachable = true
+        compose.onNodeWithText("连接并预览目录").performClick()
+        awaitText("第一集.mkv")
+        screenshot("storage-preview")
+        compose.onNodeWithText("动画").performClick()
+        awaitText("当前目录：/动画")
+        // 预览阶段不保存，选定目录后才添加。
+        assertTrue(requests.none { it == "POST /v1/storage/sources" })
+        awaitText("添加当前目录").performClick()
+        awaitRequest { it == "POST /v1/storage/sources" }
+        awaitText("家里的 NAS")
+
+        compose.onNodeWithContentDescription("添加资源库").performClick()
+        awaitText("夸克网盘 TV 版").performClick()
+        awaitText("生成二维码").performClick()
+        awaitText("已扫码，请在手机上确认登录")
+        screenshot("storage-qr")
+        scanned = true
+        // 登录后接着选择目录，由用户决定扫描哪里。
+        awaitText("扫描整个资源库")
+        assertTrue(requests.none { it.endsWith("/scan") })
+        awaitText("动画").performClick()
+        awaitText("扫描当前目录").performClick()
+        awaitRequest { it == "POST /v1/storage/sources/9/scan" }
+        awaitText("家里的 NAS")
+        assertEquals(1, requests.count { it.endsWith("/qr/start") })
+    }
+
+    private fun state(value: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, value)
+    private fun hasAnyState() = SemanticsMatcher.keyIsDefined(SemanticsProperties.StateDescription)
 }
+
+private const val PREVIEW = """{"current_path":"/","items":[{"name":"动画","path":"/动画","type":"dir","size":0},
+    {"name":"第一集.mkv","path":"/第一集.mkv","type":"file","size":2396647063}]}"""

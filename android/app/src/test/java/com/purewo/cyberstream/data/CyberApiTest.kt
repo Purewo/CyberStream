@@ -73,16 +73,16 @@ class CyberApiTest {
         data("""{"id":5,"name":"Kids TV","description":null,"sources":[{"id":9,"source_id":2,"root_path":"动画/国产","source":{"name":"NAS"}},
             {"id":10,"source_id":3,"root_path":"/"}]}""")
         assertEquals(
-            listOf(LibraryBinding("9", "NAS", "/动画/国产"), LibraryBinding("10", "挂载点 3", "/")),
+            listOf(LibraryBinding("9", "NAS", "/动画/国产"), LibraryBinding("10", "资源库 3", "/")),
             ok(api.libraryConfig("5")).bindings,
         )
         server.takeRequest()
 
         data("""{"current_path":"/a","items":[{"name":"b c","path":"/a/b c","type":"dir"},{"name":"x.mkv","path":"/a/x.mkv","type":"file"}]}""")
-        assertEquals(listOf(StorageFolder("b c", "/a/b c")), ok(api.folders("2", "/a")))
+        assertEquals(listOf(StorageFolder("b c", "/a/b c"), StorageFolder("x.mkv", "/a/x.mkv", isFolder = false)), ok(api.folders("2", "/a")))
         val browse = requireNotNull(server.takeRequest().requestUrl)
         assertEquals("/a", browse.queryParameter("path"))
-        assertEquals("true", browse.queryParameter("dirs_only"))
+        assertEquals("false", browse.queryParameter("dirs_only"))
 
         reply("""{"code":40011,"msg":"exists"}""", 400)
         assertEquals("这个目录已经添加过了", fail(api.bindLibrarySource("5", "2", "/a")).describeLibrary("失败"))
@@ -93,10 +93,63 @@ class CyberApiTest {
         assertEquals("POST /api/v1/libraries/5/scan", server.takeRequest().run { "$method $path" })
 
         data("{}")
-        ok(api.addToLibrary("5", "m1"))
+        ok(api.addToLibrary("5", listOf("m1", "m2")))
         val membership = JSONObject(server.takeRequest().body.readUtf8())
         assertEquals("include", membership.getString("mode"))
-        assertEquals("""["m1"]""", membership.getJSONArray("movie_ids").toString())
+        assertEquals("""["m1","m2"]""", membership.getJSONArray("movie_ids").toString())
+
+        data("{}")
+        ok(api.removeFromLibrary("5", listOf("m1")))
+        val removed = server.takeRequest()
+        assertEquals("POST /api/v1/libraries/5/movie-memberships", "${removed.method} ${removed.path}")
+        assertEquals("""{"mode":"exclude","movie_ids":["m1"]}""", JSONObject(removed.body.readUtf8()).toString())
+    }
+
+    @Test
+    fun managesStorageSources() = runBlocking {
+        data("""[{"id":1,"name":"夸克","type":"quarktv","config":{"auth_state":"qr_pending"},"root_path":"/","usage":{"resource_count":0},"guards":{"can_delete_directly":true}},
+            {"id":2,"name":"NAS","type":"webdav","config":{},"root_path":"/dav","usage":{"resource_count":12},"guards":{"can_delete_directly":false}}]""")
+        val (quark, nas) = ok(api.storageSources())
+        assertTrue(quark.needsLogin && quark.removable)
+        assertEquals(listOf(false, false, 12, "WebDAV"), listOf(nas.needsLogin, nas.removable, nas.resources, nas.type))
+        server.takeRequest()
+
+        val config = requireNotNull(
+            StorageKind.WebDav.form(mapOf(StorageField.Url to " http://nas:5005/my%20dav/ ", StorageField.Password to "p w")).config,
+        )
+        assertEquals("nas", config.getString("host"))
+        assertEquals(5005, config.getInt("port"))
+        assertEquals(false, config.getBoolean("secure"))
+        assertEquals("/my dav", config.getString("root"))
+        assertEquals("p w", config.getString("password"))
+        // 预览路径相对于原来的根目录。
+        assertEquals("/my dav/影视/电影", StorageKind.WebDav.rootedAt(config, "影视/电影").getString("root"))
+        assertEquals("/my dav", StorageKind.WebDav.rootedAt(config, "/").getString("root"))
+        assertEquals("/动画", StorageKind.Smb.rootedAt(JSONObject(), "/动画").getString("root"))
+        assertEquals("/mnt/a", StorageKind.Local.rootedAt(JSONObject().put("root_path", "/mnt/"), "a").getString("root_path"))
+        assertTrue(!config.has("username"))
+        assertEquals("请填写共享名称", StorageKind.Smb.form(mapOf(StorageField.Host to "nas")).problem)
+        assertTrue(StorageKind.WebDav.form(mapOf(StorageField.Url to "nas:5005")).problem != null)
+
+        // 首次登录新建，重试只针对已有的挂载点。
+        suspend fun login(kind: StorageKind, id: String?): Pair<String?, JSONObject> {
+            data("""{"auth_state":"qr_pending","source":{"id":7}}""")
+            assertEquals("7", ok(api.startStorageLogin(kind, id, "名称", emptyList())).sourceId)
+            return server.takeRequest().run { path to JSONObject(body.readUtf8()) }
+        }
+        val prefix = "/api/v1/storage/managed"
+        login(StorageKind.Quark, null).let { (path, body) ->
+            assertEquals("$prefix/quarktv/qr/start", path)
+            assertEquals("名称", body.getString("name"))
+        }
+        login(StorageKind.Quark, "7").let { (path, body) ->
+            assertEquals("$prefix/quarktv/qr/restart", path)
+            assertEquals("7", body.getString("source_id"))
+        }
+        assertEquals("$prefix/baidunetdisk/oauth/start", login(StorageKind.Baidu, null).first)
+        assertEquals("$prefix/guangyapan/sms/start", login(StorageKind.Guangya, null).first)
+        assertEquals("$prefix/123pan/login", login(StorageKind.Pan123, null).first)
+        assertEquals("$prefix/123pan/login/restart", login(StorageKind.Pan123, "7").first)
     }
 
     @Test

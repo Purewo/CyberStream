@@ -90,12 +90,13 @@ class CyberApi(
         country: String? = null,
         year: String? = null,
         sortBy: String? = null,
+        keyword: String? = null,
     ): ApiResult<MoviePage> {
         val urls = urls
         val path = if (libraryId == null) "/v1/movies" else "/v1/libraries/${segment(libraryId)}/movies"
         val query = listOf(
             "page" to page.toString(), "page_size" to pageSize.toString(), "genre" to genre, "country" to country,
-            "year" to year, "sort_by" to sortBy, "order" to sortBy?.let { "desc" },
+            "year" to year, "sort_by" to sortBy, "order" to sortBy?.let { "desc" }, "keyword" to keyword,
         )
         return call("GET", path, query = query).objectData().map { Parsers.page(it, urls, pageSize) }
     }
@@ -141,16 +142,68 @@ class CyberApi(
     suspend fun scanLibrary(id: String): ApiResult<Unit> =
         call("POST", "/v1/libraries/${segment(id)}/scan", JSONObject()).map { }
 
-    suspend fun addToLibrary(id: String, movieId: String): ApiResult<Unit> = call(
+    suspend fun addToLibrary(id: String, movieIds: List<String>) = setMembership(id, "include", movieIds)
+
+    /** 只影响专辑。标记为排除后，由目录自动收录的影片也不会再出现，重新加入即可恢复。 */
+    suspend fun removeFromLibrary(id: String, movieIds: List<String>) = setMembership(id, "exclude", movieIds)
+
+    private suspend fun setMembership(id: String, mode: String, movieIds: List<String>): ApiResult<Unit> = call(
         "POST", "/v1/libraries/${segment(id)}/movie-memberships",
-        jsonOf("mode" to "include", "movie_ids" to JSONArray(listOf(movieId))),
+        jsonOf("mode" to mode, "movie_ids" to JSONArray(movieIds)),
     ).map { }
 
     suspend fun storageSources(): ApiResult<List<StorageSource>> =
-        call("GET", "/v1/storage/sources").arrayData().map(LibraryAdminParsers::sources)
+        call("GET", "/v1/storage/sources").arrayData().map(StorageAdminParsers::sources)
+
+    suspend fun storageKinds(): ApiResult<List<StorageKind>> =
+        call("GET", "/v1/storage/provider-types").arrayData().map(StorageAdminParsers::kinds)
+
+    /** 只试连，不保存。 */
+    suspend fun previewStorage(kind: StorageKind, config: JSONObject, path: String): ApiResult<List<StorageFolder>> = call(
+        "POST", "/v1/storage/preview", jsonOf("type" to kind.type, "config" to config, "target_path" to path, "dirs_only" to false),
+    ).objectData().map(LibraryAdminParsers::folders)
+
+    suspend fun createStorageSource(name: String, kind: StorageKind, config: JSONObject): ApiResult<Unit> =
+        call("POST", "/v1/storage/sources", jsonOf("name" to name, "type" to kind.type, "config" to config)).map { }
+
+    suspend fun scanStorageSource(id: String, path: String): ApiResult<Unit> =
+        call("POST", "/v1/storage/sources/${segment(id)}/scan", jsonOf("root_path" to path)).map { }
+
+    /** 不带保险库 PIN。仍有影片或专辑在用时后端会拒绝。 */
+    suspend fun deleteStorageSource(id: String): ApiResult<Unit> =
+        call("DELETE", "/v1/storage/sources/${segment(id)}", query = listOf("keep_metadata" to "false")).map { }
+
+    /** 指定 sourceId 时为已有挂载点重新登录，不会新建。 */
+    suspend fun startStorageLogin(
+        kind: StorageKind, sourceId: String?, name: String, extra: List<Pair<String, String>>,
+    ): ApiResult<StorageAuth> {
+        val step = when (kind.login) {
+            StorageLogin.Password -> if (sourceId == null) "login" else "login/restart"
+            else -> "${loginPath(kind)}/${if (sourceId == null) "start" else "restart"}"
+        }
+        val target = if (sourceId == null) "name" to name else "source_id" to sourceId
+        return storageLogin(kind, step, target, *extra.toTypedArray())
+    }
+
+    suspend fun pollStorageLogin(kind: StorageKind, sourceId: String) =
+        storageLogin(kind, "${loginPath(kind)}/poll", "source_id" to sourceId)
+
+    /** 提交短信验证码，或授权页显示的授权码。 */
+    suspend fun confirmStorageLogin(kind: StorageKind, sourceId: String, code: String) =
+        if (kind.login == StorageLogin.Sms) storageLogin(kind, "sms/verify", "source_id" to sourceId, "verify_code" to code)
+        else storageLogin(kind, "oauth/complete", "source_id" to sourceId, "authorization_code" to code)
+
+    private fun loginPath(kind: StorageKind) = when (kind.login) {
+        StorageLogin.Sms -> "sms"
+        StorageLogin.OAuth -> "oauth"
+        else -> "qr"
+    }
+
+    private suspend fun storageLogin(kind: StorageKind, step: String, vararg body: Pair<String, String>): ApiResult<StorageAuth> =
+        call("POST", "/v1/storage/managed/${kind.type}/$step", jsonOf(*body)).objectData().map(StorageAdminParsers::auth)
 
     suspend fun folders(sourceId: String, path: String): ApiResult<List<StorageFolder>> = call(
-        "GET", "/v1/storage/sources/${segment(sourceId)}/browse", query = listOf("path" to path, "dirs_only" to "true"),
+        "GET", "/v1/storage/sources/${segment(sourceId)}/browse", query = listOf("path" to path, "dirs_only" to "false"),
     ).objectData().map(LibraryAdminParsers::folders)
 
     suspend fun detail(movieId: String): ApiResult<Movie> {

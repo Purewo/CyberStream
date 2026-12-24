@@ -1,13 +1,17 @@
 package com.purewo.cyberstream.ui
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -26,9 +30,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,6 +61,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,25 +140,65 @@ fun ProgressLine(fraction: Float, modifier: Modifier = Modifier) {
 }
 
 /** 海报图保持纯净，不叠加任何元素；观看进度、评分和画质在详情页查看。 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PosterCard(movie: Movie, modifier: Modifier = Modifier, onClick: (Movie) -> Unit) {
+fun PosterCard(
+    movie: Movie, modifier: Modifier = Modifier, longClickLabel: String? = null, onLongClick: (() -> Unit)? = null,
+    onClick: (Movie) -> Unit,
+) {
     val shape = RoundedCornerShape(skin.posterRadius)
     Column(
-        modifier.clip(shape).clickable(role = Role.Button) { onClick(movie) }
+        modifier.clip(shape)
+            .combinedClickable(role = Role.Button, onLongClickLabel = longClickLabel, onLongClick = onLongClick) { onClick(movie) }
             .semantics(mergeDescendants = true) { contentDescription = movie.title },
+    ) { PosterContent(movie) }
+}
+
+/** 多选用的海报。只有选择状态叠加在图上，已在专辑中的影片变暗且不能选择。 */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SelectablePoster(movie: Movie, selected: Boolean, added: Boolean, onToggle: () -> Unit, onOpen: () -> Unit) {
+    val shape = RoundedCornerShape(skin.posterRadius)
+    Column(
+        Modifier.clip(shape)
+            .combinedClickable(role = Role.Checkbox, onLongClickLabel = "查看详情", onLongClick = onOpen) { if (!added) onToggle() }
+            .semantics(mergeDescendants = true) {
+                contentDescription = movie.title
+                stateDescription = if (added) "已在专辑中" else if (selected) "已选择" else "未选择"
+            },
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(shape).border(0.5.dp, skin.border, shape)) {
-            Artwork(movie.posterUrls.ifEmpty { movie.backdropUrls }, movie.title, Modifier.fillMaxSize())
+        PosterContent(movie) {
+            if (added || selected) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (added) 0.6f else 0.3f)))
+            if (selected) Box(Modifier.fillMaxSize().border(2.5.dp, skin.primary, shape))
+            if (added) {
+                Text("已在专辑", Modifier.align(Alignment.Center), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            } else {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(6.dp).size(24.dp).clip(CircleShape)
+                        .background(if (selected) skin.primary else Color.Black.copy(alpha = 0.45f))
+                        .border(1.5.dp, if (selected) skin.primary else Color.White.copy(alpha = 0.8f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) { if (selected) Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = skin.onPrimary) }
+            }
         }
-        Text(
-            movie.title, Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp), color = skin.textPrimary,
-            fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            cardSubtitle(movie), Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp), color = skin.textMuted,
-            fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
     }
+}
+
+@Composable
+private fun ColumnScope.PosterContent(movie: Movie, overlay: @Composable BoxScope.() -> Unit = {}) {
+    val shape = RoundedCornerShape(skin.posterRadius)
+    Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(shape).border(0.5.dp, skin.border, shape)) {
+        Artwork(movie.posterUrls.ifEmpty { movie.backdropUrls }, movie.title, Modifier.fillMaxSize())
+        overlay()
+    }
+    Text(
+        movie.title, Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp), color = skin.textPrimary,
+        fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
+    Text(
+        cardSubtitle(movie), Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp), color = skin.textMuted,
+        fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -160,7 +207,7 @@ fun PosterRow(movies: List<Movie>, cardWidth: Dp = 114.dp, onClick: (Movie) -> U
         contentPadding = PaddingValues(horizontal = PagePadding),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        items(movies, key = { it.key }) { PosterCard(it, Modifier.width(cardWidth), onClick) }
+        items(movies, key = { it.key }) { PosterCard(it, Modifier.width(cardWidth), onClick = onClick) }
     }
 }
 

@@ -53,7 +53,6 @@ import com.purewo.cyberstream.data.Library
 import com.purewo.cyberstream.data.LibraryBinding
 import com.purewo.cyberstream.data.LibraryConfig
 import com.purewo.cyberstream.data.Movie
-import com.purewo.cyberstream.data.StorageFolder
 import com.purewo.cyberstream.data.StorageSource
 import com.purewo.cyberstream.data.describeLibrary
 import com.purewo.cyberstream.ui.CyberActions
@@ -229,13 +228,13 @@ fun LibraryConfigScreen(actions: CyberActions, id: String) {
         when {
             state.loading -> LoadingBox()
             config == null -> MessageBox("专辑设置加载失败", detail = state.error, action = "重试", onAction = viewModel::load)
-            else -> LibraryConfigForm(config, state, viewModel) { actions.pickLibraryFolder(id) }
+            else -> LibraryConfigForm(config, state, viewModel, { actions.pickMovies(id) }) { actions.pickLibraryFolder(id) }
         }
     }
 }
 
 @Composable
-private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, viewModel: LibraryConfigViewModel, onAdd: () -> Unit) {
+private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, viewModel: LibraryConfigViewModel, onPick: () -> Unit, onAddFolder: () -> Unit) {
     // 只有服务器上的值变化时才重置输入，增删目录后的刷新不会丢掉未保存的内容。
     var name by rememberSaveable(config.name) { mutableStateOf(config.name) }
     var description by rememberSaveable(config.description) { mutableStateOf(config.description) }
@@ -249,9 +248,11 @@ private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, 
                 enabled = !state.busy && (name.trim() != config.name || description.trim() != config.description),
             ) { viewModel.save(name, description) }
         }
-        SectionTitle("内容来源", Modifier.padding(top = 14.dp))
+        SectionTitle("影片", Modifier.padding(top = 14.dp))
+        GhostButton("从片库添加影片", Modifier.padding(horizontal = PagePadding).fillMaxWidth(), addIcon(), enabled = !state.busy, onClick = onPick)
+        SectionTitle("按目录收录（可选）", Modifier.padding(top = 14.dp))
         Text(
-            "专辑会收录这些目录中的影片。单部影片可在详情页加入。", Modifier.padding(horizontal = PagePadding).padding(bottom = 10.dp),
+            "绑定存放影片的目录后，目录中的影片都会归入专辑。", Modifier.padding(horizontal = PagePadding).padding(bottom = 10.dp),
             color = skin.textMuted, fontSize = 12.sp,
         )
         config.bindings.forEach { binding ->
@@ -262,7 +263,7 @@ private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, 
             }
         }
         Column(Modifier.padding(horizontal = PagePadding, vertical = 4.dp)) {
-            GhostButton("添加目录", Modifier.fillMaxWidth(), addIcon(), enabled = !state.busy, onClick = onAdd)
+            GhostButton("添加目录", Modifier.fillMaxWidth(), addIcon(), enabled = !state.busy, onClick = onAddFolder)
             if (config.bindings.isNotEmpty()) {
                 GhostButton("扫描新影片", Modifier.padding(top = 10.dp).fillMaxWidth(), enabled = !state.busy, onClick = viewModel::scan)
             }
@@ -278,7 +279,7 @@ private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, 
         }
     }
     if (deleting) {
-        ConfirmDialog("删除「${config.name}」？", "只删除专辑本身，影片和存储中的文件不受影响。", "删除", { deleting = false }, viewModel::delete)
+        ConfirmDialog("删除「${config.name}」？", "只删除专辑本身，影片和存储中的文件不受影响。", "删除", { deleting = false }, onConfirm = viewModel::delete)
     }
 }
 
@@ -286,16 +287,18 @@ private fun LibraryConfigForm(config: LibraryConfig, state: LibraryConfigState, 
 private fun addIcon() = rememberVectorPainter(Icons.Filled.Add)
 
 @Composable
-private fun ConfirmDialog(title: String, text: String, action: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+internal fun ConfirmDialog(
+    title: String, text: String, action: String, onDismiss: () -> Unit, danger: Boolean = true, onConfirm: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = onDismiss, title = { Text(title) }, text = { Text(text) },
-        confirmButton = { TextButton({ onDismiss(); onConfirm() }) { Text(action, color = skin.danger) } },
+        confirmButton = { TextButton({ onDismiss(); onConfirm() }) { Text(action, color = if (danger) skin.danger else skin.primary) } },
         dismissButton = { TextButton(onDismiss) { Text("取消") } },
     )
 }
 
 @Composable
-private fun ListRow(title: String, detail: String? = null, onClick: (() -> Unit)? = null, trailing: @Composable () -> Unit) {
+internal fun ListRow(title: String, detail: String? = null, onClick: (() -> Unit)? = null, trailing: @Composable () -> Unit) {
     val shape = RoundedCornerShape(skin.cardRadius)
     Row(
         Modifier.padding(horizontal = PagePadding).padding(bottom = 8.dp).fillMaxWidth().clip(shape).background(skin.surface)
@@ -317,62 +320,39 @@ private fun ListRow(title: String, detail: String? = null, onClick: (() -> Unit)
 data class FolderPickerState(
     val sources: List<StorageSource> = emptyList(),
     val source: StorageSource? = null,
-    /** 从根目录到当前目录，最后一项为当前目录。 */
-    val trail: List<StorageFolder> = emptyList(),
-    val folders: List<StorageFolder> = emptyList(),
     val loading: Boolean = true,
     val error: String? = null,
     val busy: Boolean = false,
     val done: Boolean = false,
-) {
-    val path get() = trail.lastOrNull()?.path ?: "/"
-}
+)
 
 class FolderPickerViewModel(private val container: AppContainer, private val libraryId: String) : ViewModel() {
     private val mutableState = MutableStateFlow(FolderPickerState())
     val state = mutableState.asStateFlow()
+    val browser = FolderBrowser(viewModelScope) { path ->
+        state.value.source?.let { container.api.folders(it.id, path) } ?: ApiResult.Ok(emptyList())
+    }
     private var job: Job? = null
 
-    init {
-        reload()
+    /** 进入页面，或添加资源库后返回。已进入目录时保持不变。 */
+    fun resume() {
+        if (state.value.source == null) loadSources()
     }
 
-    fun reload() {
+    fun loadSources() {
         job?.cancel()
-        mutableState.update { it.copy(loading = true, error = null, folders = emptyList()) }
-        val current = state.value
+        mutableState.update { it.copy(loading = true, error = null) }
         job = viewModelScope.launch {
-            val source = current.source
-            if (source == null) {
-                when (val result = container.api.storageSources()) {
-                    is ApiResult.Ok -> mutableState.update { it.copy(sources = result.data, loading = false) }
-                    is ApiResult.Fail -> fail(result, "挂载点加载失败")
-                }
-            } else {
-                when (val result = container.api.folders(source.id, current.path)) {
-                    is ApiResult.Ok -> mutableState.update { it.copy(folders = result.data, loading = false) }
-                    is ApiResult.Fail -> fail(result, "目录读取失败")
-                }
+            when (val result = container.api.storageSources()) {
+                is ApiResult.Ok -> mutableState.update { it.copy(sources = result.data.filterNot { it.needsLogin }, loading = false) }
+                is ApiResult.Fail -> mutableState.update { it.copy(loading = false, error = result.describeLibrary("资源库加载失败")) }
             }
         }
     }
 
-    private fun fail(result: ApiResult.Fail, fallback: String) =
-        mutableState.update { it.copy(loading = false, error = result.describeLibrary(fallback)) }
-
-    fun open(source: StorageSource) {
-        mutableState.update { it.copy(source = source, trail = emptyList()) }
-        reload()
-    }
-
-    fun open(folder: StorageFolder) {
-        mutableState.update { it.copy(trail = it.trail + folder) }
-        reload()
-    }
-
-    fun up() {
-        mutableState.update { if (it.trail.isEmpty()) it.copy(source = null) else it.copy(trail = it.trail.dropLast(1)) }
-        reload()
+    fun open(source: StorageSource?) {
+        mutableState.update { it.copy(source = source) }
+        if (source != null) browser.start()
     }
 
     fun choose() {
@@ -381,7 +361,7 @@ class FolderPickerViewModel(private val container: AppContainer, private val lib
         if (current.busy) return
         mutableState.update { it.copy(busy = true) }
         viewModelScope.launch {
-            when (val result = container.api.bindLibrarySource(libraryId, source.id, current.path)) {
+            when (val result = container.api.bindLibrarySource(libraryId, source.id, browser.state.value.path)) {
                 is ApiResult.Ok -> {
                     container.messages.tryEmit("目录已添加，扫描后可发现新影片")
                     container.libraryChanges.changed()
@@ -400,36 +380,35 @@ class FolderPickerViewModel(private val container: AppContainer, private val lib
 fun FolderPickerScreen(actions: CyberActions, libraryId: String) {
     val viewModel = containerViewModel { FolderPickerViewModel(it, libraryId) }
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val folder by viewModel.browser.state.collectAsStateWithLifecycle()
     LaunchedEffect(state.done) { if (state.done) actions.back() }
+    LaunchedEffect(Unit) { viewModel.resume() }
     val source = state.source
-    BackHandler(enabled = source != null && !state.done, onBack = viewModel::up)
+    val up = { if (folder.atRoot) viewModel.open(null) else viewModel.browser.up() }
+    BackHandler(enabled = source != null && !state.done, onBack = up)
     Column(Modifier.fillMaxSize()) {
-        PageHeader(if (source == null) "选择挂载点" else source.name, onBack = { if (source == null) actions.back() else viewModel.up() })
-        if (source != null) {
-            Text(
-                "当前目录：${state.path}", Modifier.padding(horizontal = PagePadding).padding(bottom = 10.dp),
-                color = skin.textMuted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
-        }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 12.dp)) {
-            val arrow: @Composable () -> Unit = {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(24.dp), tint = skin.textMuted)
+        PageHeader(if (source == null) "选择资源库" else source.name, onBack = { if (source == null) actions.back() else up() })
+        if (source == null) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 12.dp)) {
+                when {
+                    state.loading -> item { LoadingBox() }
+                    state.error != null ->
+                        item { MessageBox("加载失败", detail = state.error, action = "重试", onAction = viewModel::loadSources) }
+                    state.sources.isEmpty() ->
+                        item { MessageBox("还没有资源库", detail = "先添加网盘或 NAS。", action = "添加资源库", onAction = { actions.addStorage() }) }
+                    else -> items(state.sources, key = { it.id }) {
+                        ListRow(it.name, it.type, { viewModel.open(it) }) {
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(24.dp), tint = skin.textMuted)
+                        }
+                    }
+                }
             }
-            when {
-                state.loading -> item { LoadingBox() }
-                state.error != null -> item { MessageBox("加载失败", detail = state.error, action = "重试", onAction = viewModel::reload) }
-                source == null && state.sources.isEmpty() ->
-                    item { MessageBox("还没有挂载点", detail = "请先在网页端或 PC 端添加挂载点。") }
-                source == null -> items(state.sources, key = { it.id }) { ListRow(it.name, it.type, { viewModel.open(it) }, arrow) }
-                state.folders.isEmpty() -> item { MessageBox("没有子目录", detail = "可以直接选择当前目录。") }
-                else -> items(state.folders, key = { it.path }) { ListRow(it.name, onClick = { viewModel.open(it) }, trailing = arrow) }
-            }
-        }
-        if (source != null) {
+        } else {
+            FolderList(folder, viewModel.browser::open, viewModel.browser::reload, Modifier.weight(1f))
             PrimaryButton(
-                if (state.trail.isEmpty()) "选择整个挂载点" else "选择当前目录",
+                if (folder.atRoot) "选择整个资源库" else "选择当前目录",
                 Modifier.padding(horizontal = PagePadding).padding(top = 8.dp, bottom = bottomContentPadding(false)).fillMaxWidth(),
-                enabled = !state.loading && state.error == null, busy = state.busy, onClick = viewModel::choose,
+                enabled = !folder.loading && folder.error == null, busy = state.busy, onClick = viewModel::choose,
             )
         }
     }
@@ -463,7 +442,7 @@ class AddToLibraryViewModel(private val container: AppContainer, private val mov
         if (state.value.busyId != null) return
         mutableState.update { it.copy(busyId = library.id, error = null) }
         viewModelScope.launch {
-            when (val result = container.api.addToLibrary(library.id, movie.id)) {
+            when (val result = container.api.addToLibrary(library.id, listOf(movie.id))) {
                 is ApiResult.Ok -> {
                     container.messages.tryEmit("已加入「${library.name}」")
                     container.libraryChanges.changed()

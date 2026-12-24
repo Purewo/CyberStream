@@ -121,7 +121,7 @@ fun AlbumsScreen(actions: CyberActions) {
     val canManage = LocalCanManage.current
     var creating by rememberSaveable { mutableStateOf(false) }
     if (creating) {
-        CreateLibraryDialog(onCreated = { creating = false; actions.configureLibrary(it.id) }, onDismiss = { creating = false })
+        CreateLibraryDialog(onCreated = { creating = false; actions.pickMovies(it.id) }, onDismiss = { creating = false })
     }
     Column(Modifier.fillMaxSize()) {
         PageHeader("专辑") {
@@ -148,7 +148,7 @@ fun AlbumsScreen(actions: CyberActions) {
                             MessageBox("专辑加载失败", detail = state.error, action = "重试") { viewModel.load() }
                         }
                         state.items.isEmpty() -> item("empty", FullRow) {
-                            if (canManage) MessageBox("还没有专辑", detail = "新建专辑后添加目录或影片。", action = "新建专辑") { creating = true }
+                            if (canManage) MessageBox("还没有专辑", detail = "新建专辑，再从片库中挑选影片。", action = "新建专辑") { creating = true }
                             else MessageBox("还没有专辑", detail = "专辑由管理员创建。")
                         }
                     }

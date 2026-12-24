@@ -637,7 +637,7 @@ private fun WideDetail(
                     Column {
                         WideTitle("相关推荐")
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(state.related, key = { it.key }) { PosterCard(it, Modifier.width(124.dp), actions::open) }
+                            items(state.related, key = { it.key }) { PosterCard(it, Modifier.width(124.dp), onClick = actions::open) }
                         }
                     }
                 }

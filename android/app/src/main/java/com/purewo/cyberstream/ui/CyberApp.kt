@@ -77,6 +77,8 @@ import com.purewo.cyberstream.R
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.PlayOptions
 import com.purewo.cyberstream.data.ResourceCatalog
+import com.purewo.cyberstream.data.StorageKind
+import com.purewo.cyberstream.data.StorageSource
 import com.purewo.cyberstream.ui.screens.AlbumsScreen
 import com.purewo.cyberstream.ui.screens.ConnectionScreen
 import com.purewo.cyberstream.ui.screens.DetailScreen
@@ -91,7 +93,11 @@ import com.purewo.cyberstream.ui.screens.VaultScreen
 import com.purewo.cyberstream.ui.screens.SkinScreen
 import com.purewo.cyberstream.ui.screens.PasswordScreen
 import com.purewo.cyberstream.ui.screens.LibraryConfigScreen
+import com.purewo.cyberstream.ui.screens.MoviePickerScreen
 import com.purewo.cyberstream.ui.screens.FolderPickerScreen
+import com.purewo.cyberstream.ui.screens.StorageAddScreen
+import com.purewo.cyberstream.ui.screens.StorageBrowseScreen
+import com.purewo.cyberstream.ui.screens.StorageScreen
 import com.purewo.cyberstream.ui.theme.CyberSkins
 import com.purewo.cyberstream.ui.theme.CyberTheme
 import com.purewo.cyberstream.ui.theme.skin
@@ -133,6 +139,17 @@ class CyberActions(
     fun vault() = nav.navigate("vault") { launchSingleTop = true }
     fun skins() = nav.navigate("skins") { launchSingleTop = true }
     fun password() = nav.navigate("password") { launchSingleTop = true }
+    fun browseStorage(id: String, name: String) =
+        nav.navigate("storage-browse/${Uri.encode(id)}?name=${Uri.encode(name)}") { launchSingleTop = true }
+
+    fun storage() = nav.navigate("storage") { launchSingleTop = true }
+
+    /** 指定 source 时为已有挂载点重新登录。 */
+    fun addStorage(kind: StorageKind? = null, source: StorageSource? = null) = nav.navigate(
+        "storage-add?type=${kind?.type.orEmpty()}&source=${Uri.encode(source?.id.orEmpty())}&name=${Uri.encode(source?.name.orEmpty())}",
+    ) { launchSingleTop = true }
+
+    fun pickMovies(libraryId: String) = nav.navigate("library-movies/${Uri.encode(libraryId)}") { launchSingleTop = true }
     fun configureLibrary(id: String) = nav.navigate("library-config/${Uri.encode(id)}") { launchSingleTop = true }
     fun pickLibraryFolder(id: String) = nav.navigate("library-folder/${Uri.encode(id)}") { launchSingleTop = true }
 
@@ -251,6 +268,18 @@ private fun MainScreens(container: AppContainer, app: AppViewModel, playback: Pl
             composable("vault") { SafePage { VaultScreen(actions) } }
             composable("skins") { SafePage { SkinScreen(actions, app) } }
             composable("password") { SafePage { PasswordScreen(actions) } }
+            composable("storage-browse/{id}?name={name}", listOf(navArgument("name") { defaultValue = "" })) {
+                SafePage { StorageBrowseScreen(actions, it.arguments?.getString("id").orEmpty(), it.arguments?.getString("name").orEmpty()) }
+            }
+            composable("storage") { SafePage { StorageScreen(actions) } }
+            composable(
+                "storage-add?type={type}&source={source}&name={name}",
+                listOf("type", "source", "name").map { navArgument(it) { defaultValue = "" } },
+            ) { entry ->
+                fun arg(name: String) = entry.arguments?.getString(name)?.ifEmpty { null }
+                SafePage { StorageAddScreen(actions, StorageKind.of(arg("type")), arg("source"), arg("name")) }
+            }
+            composable("library-movies/{id}") { SafePage { MoviePickerScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable("library-config/{id}") { SafePage { LibraryConfigScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable("library-folder/{id}") { SafePage { FolderPickerScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable(
@@ -277,7 +306,7 @@ private fun MainScreens(container: AppContainer, app: AppViewModel, playback: Pl
                 route,
                 section = when {
                     route?.startsWith("library-") == true -> "albums"
-                    route == "skins" || route == "password" -> "mine"
+                    route == "skins" || route == "password" || route?.startsWith("storage") == true -> "mine"
                     route?.startsWith("browse") != true -> route
                     current.arguments?.getString("library").isNullOrEmpty() -> "library"
                     else -> "albums"
