@@ -172,6 +172,7 @@ SCOPE_TOOLS = {
         "favorite_get", "favorite_add", "favorite_remove",
     ),
     LIBRARY_MANAGE: (
+        "library_memberships", "library_memberships_set", "library_memberships_remove",
         "library_scan", "storage_scan", "system_scan_status", "system_scan",
         "subtitles_online_bind", "subtitles_upload", "subtitle_set_default", "subtitle_delete",
         "metadata_overview", "metadata_quality_summary", "metadata_review_taxonomy", "metadata_providers",

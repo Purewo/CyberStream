@@ -324,6 +324,44 @@ def test_admin_scopes_are_independent_and_follow_live_role():
     assert admin.get(f"{MCP}/me").json["data"]["token"]["scopes"] == []
 
 
+def test_library_manage_key_edits_album_movies():
+    app = make_app(MCP_ENABLED=True)
+    admin, _ = session_client(app, "manager", User.ROLE_ADMIN)
+    viewer, _ = session_client(app, "viewer")
+    transport = app.test_client()
+    with app.app_context():
+        library = Library(name="Example", slug="example")
+        movies = [
+            Movie(title=f"demo {i}", tmdb_id=f"movie/{i}", scraper_source="TMDB", cover=f"/{i}.jpg") for i in range(3)
+        ]
+        db.session.add_all([library, *movies])
+        db.session.commit()
+        library_id, ids = library.id, [movie.id for movie in movies]
+    manager = open_session(transport, issue(admin, scopes=["catalog_read", "library_manage"]))
+    reader = open_session(transport, issue(viewer, scopes=["catalog_read"]))
+    names = {"library_memberships", "library_memberships_set", "library_memberships_remove"}
+    assert names <= tool_names(transport, manager)
+    assert not names & tool_names(transport, reader)
+    assert not {"library_create", "library_delete", "library_source_add"} & tool_names(transport, manager)
+
+    def album():
+        result = call(transport, manager, "library_movies", {"library_id": library_id})
+        return {item["id"] for item in result["structuredContent"]["data"]["items"]}
+
+    def edit(headers, name, body):
+        return call(transport, headers, name, {"library_id": library_id, "body": body})
+
+    first = {"mode": "include", "movie_ids": ids[:1]}
+    assert edit(reader, "library_memberships_set", first)["structuredContent"]["code"] == 40310
+    result = edit(manager, "library_memberships_set", first)
+    assert not result["isError"], result
+    rest = {"mode": "include", "movie_ids": ids[1:]}
+    assert not edit(manager, "library_memberships_set", rest)["isError"]
+    assert album() == set(ids)  # Adding more movies keeps the existing ones.
+    assert not edit(manager, "library_memberships_remove", {"movie_ids": ids[:1]})["isError"]
+    assert album() == set(ids[1:])
+
+
 def test_management_policy_and_token_lifecycle(app):
     viewer, user_id = session_client(app, "viewer")
     admin, _ = session_client(app, "owner", User.ROLE_ADMIN)

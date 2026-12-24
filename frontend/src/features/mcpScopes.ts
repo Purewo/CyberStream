@@ -62,7 +62,7 @@ export const MCP_SCOPE_DEFINITIONS: readonly McpScopeDefinition[] = [
   {
     key: 'library_manage',
     label: '管理片库',
-    description: '可删除全站资源索引、编辑元数据、重刮削、管理专辑扫描与共享字幕',
+    description: '可删除全站资源索引、调整专辑影片、编辑元数据、重刮削、管理专辑扫描与共享字幕',
     section: 'admin',
     defaultChecked: false,
     adminOnly: true,
