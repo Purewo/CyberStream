@@ -86,6 +86,8 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
             .and_then(|s| s.parse::<i32>().ok())
             .map(|n| ((n - 1).max(0) as usize) / 30)
             .unwrap_or(0);
+        // 首个片源加载失败时，换片源仍能接着上次的进度。
+        state.time_pos = opts.start_time;
         // 播放票据：代托管模式下 HUD 内的在线字幕 worker 拼到请求 URL 上过认证。
         state.playback_ticket = opts.playback_ticket.clone();
 
@@ -479,13 +481,14 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
                         win.toggle_fullscreen();
                         state.fullscreen = win.is_fullscreen();
                     }
-                    crate::native_player::controller::Action::SwitchResource { id, .. } => {
-                        // 记下新当前源后再丢给 mpv loadfile（apply 里走）。
-                        // 心跳快照里 position 立刻清零，避免下一 tick 把
-                        // 旧位置带到新 resource_id 上。duration 等 mpv
+                    crate::native_player::controller::Action::SwitchResource { id, url } => {
+                        // 同一集换片源接着当前进度，换集从头（必须在改当前源之前算）。
+                        // 心跳快照里 position 立刻换成新的起播位置，避免下一 tick 把
+                        // 上一集的位置带到新 resource_id 上。duration 等 mpv
                         // PROP_DURATION 触发后 state 自然刷新。
+                        let start = crate::native_player::ui::switch_start_position(&state, id);
                         state.current_resource_id = Some(id.clone());
-                        state.time_pos = 0.0;
+                        state.time_pos = start;
                         state.duration = 0.0;
                         // 换集回到「原画」默认：清掉上一集选的转码档，新集首帧播原文件。
                         state.current_quality_url = None;
@@ -512,7 +515,9 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
                         let _ = player.set_property_str("ab-loop-b", "no");
                         // 用户主动换源 = 重试播放，清掉上一次的加载失败横幅。
                         state.last_error = None;
-                        action.apply(player.handle());
+                        if let Err(e) = load_from(&player, url, start) {
+                            log::warn!("[native_player] switch resource loadfile failed: {e}");
+                        }
                     }
                     crate::native_player::controller::Action::SwitchQuality { url } => {
                         // 切清晰度：同一资源换转码档位，**保留当前进度**。
@@ -528,15 +533,8 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
                             .map(|r| r.url == *url)
                             .unwrap_or(false);
                         state.current_quality_url = if is_original { None } else { Some(url.clone()) };
-                        if pos > 0.5 {
-                            let _ = player.set_option("start", &format!("{:.3}", pos));
-                        } else {
-                            let _ = player.set_option("start", "none");
-                        }
-                        unsafe {
-                            if let Err(e) = player.command(&["loadfile", url]) {
-                                log::warn!("[native_player] switch quality loadfile failed: {e}");
-                            }
+                        if let Err(e) = load_from(&player, url, pos) {
+                            log::warn!("[native_player] switch quality loadfile failed: {e}");
                         }
                     }
                     crate::native_player::controller::Action::SetSeason(s) => {
@@ -1076,6 +1074,53 @@ mod tests {
     }
 
     #[test]
+    fn load_from_resumes_then_clears_the_start_position() {
+        // 60 秒静音 WAV（8kHz / 8bit / 单声道）。
+        let samples = 8000u32 * 60;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(8u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(samples.to_le_bytes());
+        wav.resize(44 + samples as usize, 128);
+        let path = std::env::temp_dir().join(format!("cyberstream-load-from-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+
+        let player = unsafe { MpvPlayer::create() }.unwrap();
+        for (name, value) in [("ao", "null"), ("pause", "yes")] {
+            player.set_property_str(name, value).unwrap();
+        }
+        unsafe { crate::native_player::controller::observe_default_properties(player.handle()).unwrap() };
+        for (position, expected) in [(42.5, 42.5), (0.0, 0.0)] {
+            let mut state = PlayerState { time_pos: -1.0, ..Default::default() };
+            load_from(&player, path.to_str().unwrap(), position).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut loaded = false;
+            while Instant::now() < deadline && !(loaded && (state.time_pos - expected).abs() < 0.2) {
+                unsafe {
+                    let event = mp::mpv_wait_event(player.handle(), 0.02);
+                    match (*event).event_id {
+                        mp::MPV_EVENT_FILE_LOADED => loaded = true,
+                        mp::MPV_EVENT_PROPERTY_CHANGE => state.apply_property_change(event),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(loaded && (state.time_pos - expected).abs() < 0.2, "{position}: {}", state.time_pos);
+        }
+        drop(player);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn queued_commands_do_not_outlive_destroyed_handle() {
         for _ in 0..3 {
             let player = unsafe { MpvPlayer::create() }.unwrap();
@@ -1083,6 +1128,14 @@ mod tests {
             drop(player);
         }
     }
+}
+
+/// 从 `position` 秒开始加载 `url`。mpv 的 start 会留到下一次 loadfile，
+/// 所以从头播时必须显式清掉，否则换集会带着上一次的位置。
+fn load_from(player: &MpvPlayer, url: &str, position: f64) -> Result<(), String> {
+    let start = if position > 0.5 { format!("{position:.3}") } else { "none".into() };
+    let _ = player.set_option("start", &start);
+    unsafe { player.command(&["loadfile", url]) }
 }
 
 /// Restore the OpenGL state mpv expects before each render() call.

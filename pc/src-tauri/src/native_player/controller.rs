@@ -572,8 +572,7 @@ pub enum Action {
     /// new file looks like the same content (M3.6 keeps this dumb —
     /// only switch the URL, no time preservation yet).
     SwitchResource { id: String, url: String },
-    /// 切清晰度：同一资源换云转码档位 URL，**保留当前播放进度**（区别于
-    /// SwitchResource 的从头播放）。url 是该档位的 stream-transcoded 绝对地址。
+    /// 切清晰度：同一资源换云转码档位 URL，**保留当前播放进度**。url 是该档位的 stream-transcoded 绝对地址。
     /// 实际 loadfile 在 mod.rs 主循环处理——要读 state.time_pos 决定 start，
     /// apply() 拿不到 state，所以这里只是个信号，apply() 内 noop。
     SwitchQuality { url: String },
@@ -770,27 +769,8 @@ impl Action {
                     let cmd = [c"quit".as_ptr(), ptr::null()];
                     mp::mpv_command(handle, cmd.as_ptr() as *mut _);
                 }
-                Action::SwitchResource { url, .. } => {
-                    // 切源/切集：mpv 之前为了"续播"设过 start=<seconds>，这个
-                    // 选项作用于"下一次 loadfile"，没人主动清——会污染换集。
-                    // 用户反馈："切集后进度条带着上一集的位置开始"。先把
-                    // start option 设回 "none"（mpv 文档：start=none 表示
-                    // 从头），再 loadfile 才能保证新一集回到 0。
-                    let opt_name = c"start";
-                    let opt_val = c"none";
-                    mp::mpv_set_option_string(
-                        handle,
-                        opt_name.as_ptr(),
-                        opt_val.as_ptr(),
-                    );
-                    let curl = std::ffi::CString::new(url.as_str()).unwrap_or_default();
-                    let cmd = [
-                        c"loadfile".as_ptr(),
-                        curl.as_ptr(),
-                        ptr::null(),
-                    ];
-                    mp::mpv_command(handle, cmd.as_ptr() as *mut _);
-                }
+                // 切源/切集要读 state 决定起播位置，主循环处理（mod.rs load_from）。
+                Action::SwitchResource { .. } => {}
                 // 全屏切换是 Win32 窗口层的事情，需要拿到 PlayerWindow，
                 // 由主循环处理（见 mod.rs 的 dispatch）；这里 noop。
                 Action::ToggleFullscreen => {}

@@ -48,6 +48,7 @@ mod icons {
     pub const SPEED: &str = "\u{EC4A}";      // Speed (FastForward 兜底备选)
     pub const DELETE: &str = "\u{E74D}";     // Delete (垃圾桶)
     pub const SETTINGS: &str = "\u{E713}";   // Settings (齿轮)
+    pub const SOURCES: &str = "\u{E81E}";    // MapLayers（叠层，切换片源）
 }
 
 pub struct Hud {
@@ -258,7 +259,7 @@ impl Hud {
 
     /// Popup buttons must consume rapid repeat clicks instead of toggling video fullscreen.
     pub fn popup_open(&self) -> bool {
-        self.ctx.data(|data| ["pc_settings_panel_open", "pc_subtitle_panel_open", "pc_audio_panel_open"]
+        self.ctx.data(|data| ["pc_settings_panel_open", "pc_subtitle_panel_open", "pc_audio_panel_open", SOURCE_PANEL]
             .iter().any(|key| data.get_temp::<bool>(egui::Id::new(*key)).unwrap_or(false)))
     }
 
@@ -531,7 +532,7 @@ fn draw_ui(
                     actions.push(Action::SetVolume(vol));
                 }
 
-                // 右对齐：设置 / 字幕 / 音轨 / 全屏（倍速已并入设置面板）
+                // 右对齐：设置 / 字幕 / 音轨 / 片源（剧集多源时）/ 全屏（倍速已并入设置面板）
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fs_glyph = if state.fullscreen {
                         icons::BACK_TO_WINDOW
@@ -551,6 +552,7 @@ fn draw_ui(
                     draw_audio_menu(ui, state, actions, cyan);
                     ui.add_space(6.0);
                     draw_subtitle_menu(ui, state, actions, cyan);
+                    draw_source_menu(ui, state, actions, cyan);
                     // 清晰度菜单：仅云转码资源（夸克/UC，current_resource.qualities
                     // 非空）才画。普通资源不显示，UI 与之前完全一致。
                     if state
@@ -647,7 +649,14 @@ pub fn derive_prev_next(state: &PlayerState) -> (Option<(String, String)>, Optio
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let pos = match entries.iter().position(|(_, r)| r.id == cur_id) {
+    // 同一集可能有多个片源。按集移动，落到相邻集的第一个片源（与网格点击一致），
+    // 否则「下一集」只会换到同一集的另一个片源。
+    let cur_key = match entries.iter().find(|(_, r)| r.id == cur_id) {
+        Some((key, _)) => key.clone(),
+        None => return (None, None),
+    };
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let pos = match entries.iter().position(|(key, _)| *key == cur_key) {
         Some(p) => p,
         None => return (None, None),
     };
@@ -673,6 +682,34 @@ fn resource_ep_key(r: &crate::native_player::meta::ResourceMeta) -> EpKey {
             Err(_) => EpKey::Label(s.to_string()),
         },
     }
+}
+
+/// 剧集至少有一个资源带集号或集名；电影和单文件内容都没有。
+fn is_series(movie: &crate::native_player::meta::MovieMeta) -> bool {
+    movie.resources.iter().any(|r| resource_ep_key(r) != EpKey::Movie)
+}
+
+/// 当前集（或电影）的全部片源，保留后端顺序。同集号但不同季的不算。
+fn current_episode_sources(state: &PlayerState) -> Vec<&crate::native_player::meta::ResourceMeta> {
+    let (Some(movie), Some(current)) = (state.movie.as_ref(), state.current_resource()) else {
+        return Vec::new();
+    };
+    let season_of = |r: &crate::native_player::meta::ResourceMeta| {
+        movie.seasons.iter().find(|s| s.resource_ids.contains(&r.id)).map(|s| s.season).or(r.season)
+    };
+    let key = resource_ep_key(current);
+    let season = season_of(current);
+    movie.resources.iter().filter(|r| resource_ep_key(r) == key && season_of(r) == season).collect()
+}
+
+/// 切到 `id` 时的起播位置（秒）。同一集换片源接着当前进度；换集从头。
+/// 已经播到结尾也从头，否则新片源一加载就结束，会触发自动连播跳到下一集。
+pub fn switch_start_position(state: &PlayerState, id: &str) -> f64 {
+    let finished = state.duration > 0.0 && state.time_pos > state.duration - 5.0;
+    if finished || !current_episode_sources(state).iter().any(|r| r.id == id) {
+        return 0.0;
+    }
+    state.time_pos.max(0.0)
 }
 
 /// 圆形 / 类圆形图标按钮 —— 透明底 + hover 时浅青描边，参考 web Player
@@ -1738,7 +1775,7 @@ fn draw_subtitle_menu(
                 let active = active_internal_id == Some(t.id);
                 // 内嵌字幕 chip：语言 + codec（codec 可判断是否图形字幕）。
                 let chips = sub_meta_chips(
-                    Some("sidecar"),
+                    Some("embedded"),
                     None,
                     t.lang.as_deref(),
                     t.codec.as_deref(),
@@ -1981,6 +2018,41 @@ fn draw_audio_menu(
                     .data_mut(|d| d.insert_temp(egui::Id::new("pc_audio_panel_open"), false));
             }
             ui.add_space(4.0);
+        }
+    });
+}
+
+const SOURCE_PANEL: &str = "pc_source_panel_open";
+
+/// 片源菜单：剧集当前集有多个片源时才出现，与音轨菜单同款弹层。
+fn draw_source_menu(
+    ui: &mut egui::Ui,
+    state: &PlayerState,
+    actions: &mut Vec<Action>,
+    cyan: Color32,
+) {
+    // 电影的片源列在右侧面板，这里不重复。
+    let sources = match &state.movie {
+        Some(movie) if is_series(movie) => current_episode_sources(state),
+        _ => Vec::new(),
+    };
+    if sources.len() < 2 {
+        // 按钮不画时清掉展开标志，否则 popup_open 会一直为真。
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SOURCE_PANEL), false));
+        return;
+    }
+    ui.add_space(6.0);
+    let label = format!("{} ({})", icons::SOURCES, sources.len());
+    cyber_popup_panel(ui, cyan, SOURCE_PANEL, &label, 380.0, |ui| {
+        cyber_section_title(ui, "片源", "SOURCE", cyan);
+        let before = actions.len();
+        for source in sources {
+            let active = state.current_resource_id.as_deref() == Some(source.id.as_str());
+            draw_source_row(ui, source, active, actions, cyan);
+            ui.add_space(6.0);
+        }
+        if actions.len() != before {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SOURCE_PANEL), false));
         }
     });
 }
@@ -2597,7 +2669,9 @@ fn sub_meta_chips(
     let src_label = provider_name
         .map(|p| p.to_string())
         .or_else(|| match source {
-            Some("sidecar") => Some("内嵌".to_string()),
+            // sidecar = 视频同目录的外挂字幕文件；embedded = 容器里的轨道。
+            Some("sidecar") => Some("外挂".to_string()),
+            Some("embedded") => Some("内嵌".to_string()),
             Some("manual_upload") => Some("上传".to_string()),
             Some("online_bound") => Some("在线".to_string()),
             _ => None,
@@ -3352,7 +3426,7 @@ fn draw_pill_button(
     }
 }
 
-/// 右侧详情面板：影片标题 + 当前集 + 集数网格 + 多源切换。
+/// 右侧详情面板：影片标题 + 当前集 + 集数网格；电影则列出片源。
 /// 视觉参考 web Player.tsx 的 350px 黑底面板。
 fn draw_details_panel(
     ui: &mut egui::Ui,
@@ -3520,7 +3594,7 @@ fn draw_details_panel(
         );
     }
 
-    // ---- 集数 / 多源（滚动）-----------------------------------
+    // ---- 集数 / 电影片源（滚动）-----------------------------------
     // 关键：side_panel 的可用宽度（panel_w - 滚动条预留 ~16px）必须显式
     // 传给 ScrollArea 内的子 ui，否则 ScrollArea 会把水平方向算成无界，
     // 内部的 horizontal_wrapped / Label::wrap 拿不到 wrap 边界，badge /
@@ -3546,9 +3620,9 @@ fn draw_details_panel(
 
 /// 把 resources 按 episode 分组：同一集的多个画质合到一起，按集数排列；
 /// 单集 / 多集都用同一份代码。本函数布局：
-///   - 多集 ≥ 2：5 列方块网格，每个方块显示集数；当前播放集高亮
-///     方块下方展开「源切换」列表
-///   - 单集（电影 / 标准内容）：直接铺平显示「源切换」列表
+///   - 剧集：5 列方块网格，每个方块显示集数，当前播放集高亮；
+///     当前集的片源在底部控制栏的片源菜单里切换（draw_source_menu）
+///   - 电影 / 单文件内容：直接铺平显示「源切换」列表
 fn draw_resource_groups(
     ui: &mut egui::Ui,
     state: &PlayerState,
@@ -3625,8 +3699,8 @@ fn draw_resource_groups(
     });
     ui.add_space(10.0);
 
-    if total == 1 {
-        // 单集 / 电影：直接列出源
+    if !is_series(movie) {
+        // 电影：直接列出源
         if let Some((_k, sources)) = groups.iter().next() {
             for src in sources {
                 draw_source_row(ui, src, active_id == Some(src.id.as_str()), actions, cyan);
@@ -3654,13 +3728,6 @@ fn draw_resource_groups(
     let cell = raw_cell.floor().clamp(MIN_CELL, MAX_CELL);
     // 正方形方块 —— 对标 web，高=宽。之前压成扁矩形（高 0.82×宽）显得粗笨。
     let cell_h = cell;
-
-    // 找到当前播放集的 key，用于高亮 + 默认展开。
-    let active_key = movie
-        .resources
-        .iter()
-        .find(|r| Some(r.id.as_str()) == active_id)
-        .map(resource_ep_key);
 
     let entries: Vec<(EpKey, &Vec<&crate::native_player::meta::ResourceMeta>)> =
         groups.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -3748,7 +3815,8 @@ fn draw_resource_groups(
                     EpKey::Movie => "正片".to_string(),
                 };
                 let cell = if compact == 0 { total_w.max(MIN_CELL) } else { cell };
-                let is_active = active_key.as_ref() == Some(k);
+                // 按资源判断而非集号，浏览其他季时同集号的方块不会误亮。
+                let is_active = sources.iter().any(|src| active_id == Some(src.id.as_str()));
                 let playable = !sources[0].url.is_empty();
 
                 // egui 即时模式：先 allocate 出固定尺寸的交互区并拿到本帧的
@@ -3871,31 +3939,6 @@ fn draw_resource_groups(
             }
         });
         ui.add_space(gap);
-    }
-
-    // 当前集下面展开多源切换（仅当该集 sources > 1）
-    if let (Some(k), Some(_id)) = (active_key.as_ref(), active_id) {
-        if let Some(sources) = groups.get(k) {
-            if sources.len() > 1 {
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new("当前集 · 多源")
-                        .color(Color32::from_gray(160))
-                        .size(11.0),
-                );
-                ui.add_space(6.0);
-                for src in sources {
-                    draw_source_row(
-                        ui,
-                        src,
-                        active_id == Some(src.id.as_str()),
-                        actions,
-                        cyan,
-                    );
-                    ui.add_space(6.0);
-                }
-            }
-        }
     }
 }
 
@@ -4412,4 +4455,121 @@ fn load_cjk_fonts() -> Option<FontDefinitions> {
     }
 
     Some(fonts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_player::meta::MovieMeta;
+
+    fn state(resources: serde_json::Value, seasons: serde_json::Value, current: &str) -> PlayerState {
+        let movie: MovieMeta = serde_json::from_value(serde_json::json!({
+            "id": "m", "title": "demo", "resources": resources, "seasons": seasons,
+        }))
+        .unwrap();
+        PlayerState { movie: Some(movie), current_resource_id: Some(current.into()), ..Default::default() }
+    }
+
+    fn source(id: &str, episode: Option<&str>) -> serde_json::Value {
+        serde_json::json!({ "id": id, "url": format!("http://127.0.0.1/{id}"), "episode": episode, "displayLabel": id, "storageSource": "alist" })
+    }
+
+    fn series(current: &str) -> PlayerState {
+        state(
+            serde_json::json!([
+                source("a1", Some("1")), source("b1", Some("1")), source("c1", Some("1")),
+                source("a2", Some("2")), source("b2", Some("2")), source("a3", Some("3")), source("s2", Some("1")),
+            ]),
+            serde_json::json!([
+                { "season": 1, "resourceIds": ["a1", "b1", "c1", "a2", "b2", "a3"] },
+                { "season": 2, "resourceIds": ["s2"] },
+            ]),
+            current,
+        )
+    }
+
+    /// 实际画一帧界面，返回屏幕上的全部文字。
+    fn texts(state: &PlayerState, source_panel_open: bool) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1260.0, 700.0))),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(SOURCE_PANEL), source_panel_open));
+            let frame = ctx.run(input(), |ctx| {
+                draw_ui(ctx, state, true, true, &mut Vec::new(), &mut String::new(), false);
+            });
+            out.clear();
+            frame.shapes.iter().for_each(|s| collect(&s.shape, &mut out));
+        }
+        out
+    }
+
+    fn ids(target: (Option<(String, String)>, Option<(String, String)>)) -> (Option<String>, Option<String>) {
+        (target.0.map(|t| t.0), target.1.map(|t| t.0))
+    }
+
+    #[test]
+    fn episode_navigation_skips_other_sources_of_the_same_episode() {
+        assert_eq!(ids(derive_prev_next(&series("a1"))), (None, Some("a2".into())));
+        assert_eq!(ids(derive_prev_next(&series("c1"))), (None, Some("a2".into())));
+        assert_eq!(ids(derive_prev_next(&series("b2"))), (Some("a1".into()), Some("a3".into())));
+        assert_eq!(ids(derive_prev_next(&series("a3"))), (Some("a2".into()), None));
+        let movie = state(serde_json::json!([source("x", None), source("y", None)]), serde_json::json!([]), "x");
+        assert_eq!(ids(derive_prev_next(&movie)), (None, None));
+    }
+
+    #[test]
+    fn switching_source_keeps_the_position_but_switching_episode_does_not() {
+        let mut show = series("a1");
+        (show.time_pos, show.duration) = (600.0, 1500.0);
+        assert_eq!(switch_start_position(&show, "b1"), 600.0);
+        assert_eq!(switch_start_position(&show, "a2"), 0.0);
+        assert_eq!(switch_start_position(&show, "s2"), 0.0);
+        // 上一个片源没加载出来（时长未知）时进度也不丢。
+        show.duration = 0.0;
+        assert_eq!(switch_start_position(&show, "c1"), 600.0);
+        (show.time_pos, show.duration) = (1499.0, 1500.0);
+        assert_eq!(switch_start_position(&show, "b1"), 0.0);
+        let mut movie = state(serde_json::json!([source("x", None), source("y", None)]), serde_json::json!([]), "x");
+        (movie.time_pos, movie.duration) = (600.0, 7200.0);
+        assert_eq!(switch_start_position(&movie, "y"), 600.0);
+    }
+
+    #[test]
+    fn sidecar_subtitles_are_labelled_external() {
+        let label = |source| sub_meta_chips(Some(source), None, None, None, None)[0].0.clone();
+        assert_eq!(label("sidecar"), "外挂");
+        assert_eq!(label("embedded"), "内嵌");
+    }
+
+    #[test]
+    fn series_sources_live_in_the_bottom_menu() {
+        let button = format!("{} (3)", icons::SOURCES);
+        let closed = texts(&series("b1"), false);
+        assert!(closed.contains(&button), "{closed:?}");
+        assert!(!closed.iter().any(|t| t == "ALIST"), "{closed:?}");
+        let open = texts(&series("b1"), true);
+        assert_eq!(open.iter().filter(|t| *t == "ALIST").count(), 3, "{open:?}");
+        assert_eq!(open.iter().filter(|t| *t == "正在播放").count(), 1);
+        // 只有一个片源时没有按钮。
+        assert!(!texts(&series("a3"), true).iter().any(|t| t.contains(icons::SOURCES)));
+    }
+
+    #[test]
+    fn movie_sources_stay_in_the_side_panel() {
+        let movie = state(serde_json::json!([source("x", None), source("y", None)]), serde_json::json!([]), "x");
+        let shown = texts(&movie, false);
+        assert_eq!(shown.iter().filter(|t| *t == "ALIST").count(), 2, "{shown:?}");
+        assert!(!shown.iter().any(|t| t.contains(icons::SOURCES)));
+    }
 }
