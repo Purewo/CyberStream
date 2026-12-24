@@ -1,83 +1,52 @@
-// 一次性发布脚本：创建 GitHub release + 上传 lite 资产。
-// token 从 stdin 第一行读，绝不写盘、绝不打印。用完即弃。
+// 创建 GitHub release 并上传资产。先以草稿创建，全部资产传完再公开。
+// 用法：<token 管道> | node publish_release.cjs <tag> <标题> <notes.md> <资产>...
+// token 从 stdin 读，绝不写盘、绝不打印。
 const fs = require('fs');
 const https = require('https');
+const path = require('path');
 
 const REPO = 'Purewo/CyberStream';
-const TAG = 'v1.21.1-pc.5';
-const NAME = 'CyberStream PC 1.21.1-pc.5';
-const NOTES = 'pc/RELEASE_NOTES_1.21.1-pc.5.md';
-const ASSET = 'pc/installer/dist/CyberStream_1.21.1-pc.5_lite_x64_setup.exe';
-
+const [tag, name, notesFile, ...assets] = process.argv.slice(2);
+if (!assets.length) { console.error('usage: publish_release.cjs <tag> <title> <notes.md> <asset>...'); process.exit(1); }
 const token = fs.readFileSync(0, 'utf8').trim();
 if (!token) { console.error('no token on stdin'); process.exit(1); }
 
-function req(opts, body) {
+function call(method, hostname, urlPath, type, body) {
   return new Promise((resolve, reject) => {
-    const r = https.request(opts, (res) => {
+    const r = https.request({
+      method, hostname, path: urlPath,
+      headers: {
+        Authorization: `token ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'cyberstream-release',
+        'Content-Type': type,
+        'Content-Length': Buffer.byteLength(body),
+      },
+    }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString();
+        if (res.statusCode >= 300) reject(new Error(`${method} ${urlPath}: HTTP ${res.statusCode} ${text.slice(0, 500)}`));
+        else resolve(JSON.parse(text));
+      });
     });
     r.on('error', reject);
-    if (body) r.write(body);
-    r.end();
+    r.end(body);
   });
 }
 
 (async () => {
-  const notes = fs.readFileSync(NOTES, 'utf8');
-  const payload = JSON.stringify({
-    tag_name: TAG, name: NAME, body: notes, draft: false, prerelease: false,
-  });
-
-  // 1) create release
-  const create = await req({
-    method: 'POST',
-    hostname: 'api.github.com',
-    path: `/repos/${REPO}/releases`,
-    headers: {
-      'Authorization': `token ${token}`,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'cyberstream-release',
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(payload),
-    },
-  }, payload);
-
-  if (create.status !== 201) {
-    console.error(`create release failed: HTTP ${create.status}`);
-    console.error(create.body.toString().slice(0, 800));
-    process.exit(1);
+  const release = await call('POST', 'api.github.com', `/repos/${REPO}/releases`, 'application/json',
+    JSON.stringify({ tag_name: tag, name, body: fs.readFileSync(notesFile, 'utf8'), draft: true, prerelease: false }));
+  console.log(`draft created: id=${release.id}`);
+  for (const file of assets) {
+    const asset = await call('POST', 'uploads.github.com',
+      `/repos/${REPO}/releases/${release.id}/assets?name=${encodeURIComponent(path.basename(file))}`,
+      'application/octet-stream', fs.readFileSync(file));
+    console.log(`uploaded: ${asset.name} state=${asset.state} size=${asset.size}`);
   }
-  const rel = JSON.parse(create.body.toString());
-  console.log(`release created: id=${rel.id}`);
-  console.log(`html_url: ${rel.html_url}`);
-
-  // 2) upload asset
-  const data = fs.readFileSync(ASSET);
-  const assetName = ASSET.split('/').pop();
-  console.log(`uploading ${assetName} (${(data.length / 1048576).toFixed(1)} MB)...`);
-  const up = await req({
-    method: 'POST',
-    hostname: 'uploads.github.com',
-    path: `/repos/${REPO}/releases/${rel.id}/assets?name=${encodeURIComponent(assetName)}`,
-    headers: {
-      'Authorization': `token ${token}`,
-      'Accept': 'application/vnd.github+json',
-      'User-Agent': 'cyberstream-release',
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': data.length,
-    },
-  }, data);
-
-  if (up.status !== 201) {
-    console.error(`asset upload failed: HTTP ${up.status}`);
-    console.error(up.body.toString().slice(0, 800));
-    console.error(`NOTE: release ${rel.id} exists but has no asset — fix or delete it.`);
-    process.exit(1);
-  }
-  const asset = JSON.parse(up.body.toString());
-  console.log(`asset uploaded: ${asset.name} state=${asset.state} size=${asset.size}`);
-  console.log(`download: ${asset.browser_download_url}`);
-})().catch((e) => { console.error(e); process.exit(1); });
+  const live = await call('PATCH', 'api.github.com', `/repos/${REPO}/releases/${release.id}`, 'application/json',
+    JSON.stringify({ draft: false }));
+  console.log(`published: ${live.html_url}`);
+})().catch((e) => { console.error(e.message); process.exit(1); });
