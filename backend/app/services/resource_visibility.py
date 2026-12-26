@@ -1,14 +1,17 @@
 """Apply personal resource exclusions to request-scoped catalogue reads."""
 
-from sqlalchemy import event, select, true
+from flask import request
+from sqlalchemy import event, false, select, true
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from backend.app.models import MediaResource, UserHiddenResource
-from backend.app.security import personal_resource_view_user_id
+from backend.app.security import is_admin_request, personal_resource_view_user_id
 
 
 def _visible_resource(resource, user_id):
-    return ~select(UserHiddenResource.user_id).where(
+    # A missing scope must never grant an ordinary account access.
+    grants = true() if is_admin_request() else getattr(request, "catalog_resource_filter", false())
+    return grants & ~select(UserHiddenResource.user_id).where(
         UserHiddenResource.user_id == user_id,
         UserHiddenResource.resource_id == resource.id,
     ).correlate_except(UserHiddenResource).exists()

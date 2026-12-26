@@ -11,7 +11,7 @@
 // cue to refresh history and put the webview focus back on the detail
 // page.
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 // ─── 百度网盘 stream UA 改写 ───
 //
@@ -97,6 +97,8 @@ export interface NativeResourceMeta {
   url: string;
   filename?: string;
   displayLabel?: string;
+  /** 自定义集名或无集号特别篇的标题。 */
+  episodeTitle?: string;
   qualityLabel?: string;
   sizeBytes?: number;
   /** Storage backend name (e.g. "bilibili", "115 网盘") — rendered as a
@@ -114,21 +116,8 @@ export interface NativeResourceMeta {
    *  `sub-add`. Internal/embedded subtitles are NOT in this list — mpv
    *  discovers those itself when the container is loaded. */
   subtitles?: NativeSubtitleMeta[];
-  /** 云端转码画质档位（仅 quarktv / uctv 资源命中）。后端把云盘原始下载链
-   *  转码成多档分辨率；每档一个绝对 stream-transcoded URL，mpv loadfile 可直接
-   *  消费。空 / 缺省 = 不是云转码资源，HUD 不画清晰度菜单，走原始 url 字段。*/
-  qualities?: NativeQualityMeta[];
-}
-
-export interface NativeQualityMeta {
-  /** low / normal / high / super / 2k / 4k */
-  resolution: string;
-  /** 后端给的展示名（LD / HD / FHD / 4K 等）；缺省时 HUD 退到 resolution。 */
-  label?: string;
-  /** 该档位的绝对播放 URL（getTranscodedStreamUrl 已拼好 apiBase origin）。 */
-  url: string;
-  /** 是否后端默认档位（default_resolution）；启动时优先选它起播。 */
-  isDefault?: boolean;
+  /** 支持云端转码清晰度。档位由播放器在用户打开清晰度菜单时才获取。 */
+  cloudTranscode?: boolean;
 }
 
 export interface NativeSubtitleMeta {
@@ -172,6 +161,13 @@ export interface NativeSeasonMeta {
   displayTitle: string;
   /** Resource ids of the episodes in this season. */
   resourceIds: string[];
+  /** false = 该季资源尚未获取，切到该季时播放器通过 loadSeason 请求。 */
+  loaded?: boolean;
+}
+
+export interface NativeSeasonResources {
+  resourceIds: string[];
+  resources: NativeResourceMeta[];
 }
 
 export interface NativePlayerOptions {
@@ -201,10 +197,23 @@ export interface NativePlayerOptions {
   sessionId?: string;
   /** Short-lived backend credential for native subtitle/history requests. */
   playbackTicket?: string | null;
+  /** 播放器切到未加载的季时调用；返回 null 或抛错表示失败，用户可重试。 */
+  loadSeason?: (season: number) => Promise<NativeSeasonResources | null>;
 }
 
 export async function launchNativePlayer(opts: NativePlayerOptions): Promise<void> {
+  const sessionId = opts.sessionId ?? `pc-${crypto.randomUUID()}`;
+  const seasonRequests = new Channel<number>();
+  seasonRequests.onmessage = async (season) => {
+    let data: NativeSeasonResources | null = null;
+    try {
+      data = await opts.loadSeason?.(season) ?? null;
+    } catch { /* 失败由播放器提示并允许重试 */ }
+    // 窗口已关闭时 Rust 直接忽略。
+    invoke('supply_player_season', { sessionId, season, data }).catch(() => {});
+  };
   await invoke('open_pc_player', {
+    seasonRequests,
     options: {
       url: opts.url,
       startTime: opts.startTime ?? 0,
@@ -213,7 +222,7 @@ export async function launchNativePlayer(opts: NativePlayerOptions): Promise<voi
       currentResourceId: opts.currentResourceId ?? null,
       deviceId: opts.deviceId,
       apiBase: opts.apiBase,
-      sessionId: opts.sessionId ?? null,
+      sessionId,
       playbackTicket: opts.playbackTicket ?? null,
     },
   });

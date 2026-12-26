@@ -31,7 +31,7 @@ class BangumiMetadataProvider(MetadataProviderBase):
         return {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": getattr(config, "BANGUMI_USER_AGENT", "pureworld/cyber-media/1.19.0"),
+            "User-Agent": getattr(config, "BANGUMI_USER_AGENT", "CyberStream/cyber-media/1.19.0"),
         }
 
     def _proxies(self):

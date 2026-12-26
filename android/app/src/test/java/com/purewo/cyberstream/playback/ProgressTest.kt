@@ -6,6 +6,7 @@ import com.purewo.cyberstream.data.Parsers
 import com.purewo.cyberstream.data.UserData
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -65,5 +66,19 @@ class ProgressTest {
         val watched = movie.copy(userData = UserData("r1", null, null, 120.0, 1000.0))
         assertEquals(120.0, resolveResume(catalog, null, watched, emptyList())?.data?.progressSec ?: 0.0, 0.0)
         assertEquals(60.0, resolveResume(catalog, null, watched, listOf(history("r1", null)))?.data?.progressSec ?: 0.0, 0.0)
+    }
+
+    @Test
+    fun progressFromBeforeAnAccountSwitchIsDropped() = runBlocking {
+        val sent = mutableListOf<String>()
+        val reporter = HistoryReporter { sent += it.sessionId }
+        reporter.begin("old")
+        reporter.onProgress(PlaybackProgress("old", "r", 10_000, 100_000, "playing"))
+        reporter.abandon()
+        reporter.onProgress(PlaybackProgress("old", "r", 20_000, 100_000, "playing"))
+        reporter.finish(PlaybackProgress("old", "r", 30_000, 100_000, "ended"))
+        reporter.begin("new")
+        reporter.finish(PlaybackProgress("new", "r", 40_000, 100_000, "ended"))
+        assertEquals(listOf("old", "new"), sent)
     }
 }

@@ -10,7 +10,10 @@ import com.purewo.cyberstream.data.getOrNull
 import com.purewo.cyberstream.data.text
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class PlayerResult(
@@ -45,6 +48,7 @@ class PlaybackCoordinator(
 
     private val busy = AtomicBoolean(false)
     @Volatile private var pending: Pending? = null
+    private val seasonLock = Mutex()
 
     /** 双击或准备期间的重复点击直接忽略。 */
     suspend fun play(movie: Movie, options: PlayOptions = PlayOptions(), preloaded: ResourceCatalog? = null) {
@@ -65,14 +69,19 @@ class PlaybackCoordinator(
         val known = preloaded?.takeIf { it.resources.isNotEmpty() }
         // 有本地文件时，离线也能用它组成播放目录。
         val fallback = known ?: downloaded.takeIf { it.isNotEmpty() }?.let { ResourceCatalog(emptyList(), emptyList()).withLocal(it) }
-        val fresh = async { withTimeoutOrNull(if (fallback != null) 2_500L else 20_000L) { api.resources(movie.id) } }
+        // 只取要播放的这一季，其他季由播放器在切换时加载。
+        val fresh = async {
+            withTimeoutOrNull(if (fallback != null) 2_500L else 20_000L) {
+                api.seasonCatalog(movie.id, preloaded?.seasonOf(options.resourceId)?.season ?: movie.entrySeason, options.resourceId)
+            }
+        }
         val expired = async { withTimeoutOrNull(1_500) { api.expiredSources() }.orEmpty() }
         // 先确认票据，顺带让失效登录尽早回到登录页。
         val ticket = if (downloaded.isEmpty()) tickets.ensure() else withTimeoutOrNull(2_500) { tickets.ensure() }
 
         val result = fresh.await()
         val remote = result?.getOrNull()?.takeIf { it.resources.isNotEmpty() } ?: known
-        val online = if (ticket == null && ticketRequired()) emptySet() else remote?.resources.orEmpty().mapTo(HashSet()) { it.id }
+        val online = if (ticket == null && ticketRequired()) emptySet() else remote?.ids.orEmpty()
         val base = remote ?: fallback
         if (base == null) {
             expired.cancel()
@@ -85,7 +94,7 @@ class PlaybackCoordinator(
             )
             return@coroutineScope false
         }
-        val merged = base.withLocal(downloaded)
+        val merged = base.withLocal(downloaded).let { if (online.isEmpty()) it.asLoaded() else it }
         val chosen = merged.resource(options.resourceId) ?: merged.defaultResource(movie.targetSeason) ?: merged.resources.first()
         val series = PlaybackSessionFactory(api.urls).isSeries(movie, merged)
         val target = if (options.exact) chosen else merged.preferLocal(chosen, series) { library.copy(it) != null }
@@ -110,20 +119,40 @@ class PlaybackCoordinator(
             .create(next.movie, next.options, next.catalog, ticket, local = library::copy, onlineIds = next.onlineIds)
         val sessionId = session?.text("sessionId")
         pending = next
+        sessionId?.let(reporter::begin)
         if (session == null || sessionId == null || !launch(sessionId, session.toString())) {
             pending = null
             message("原生播放器启动失败")
             return false
         }
+        SeasonLoader.open(sessionId) { loadSeason(sessionId, it) }
         return true
+    }
+
+    /** 把一季并入当前会话的目录，票据失效重播时也能找到新季的片源。 */
+    private suspend fun loadSeason(sessionId: String, season: Int): JSONObject? = seasonLock.withLock {
+        val before = pending ?: return null
+        val fresh = withTimeoutOrNull(20_000) { api.resources(before.movie.id, season) }?.getOrNull() ?: return null
+        val ticket = tickets.ensure()
+        if ((ticket == null && ticketRequired()) || pending !== before) return null
+        val next = Pending(
+            before.movie, before.options, before.catalog.merge(fresh).withLocal(library.resources(before.movie.id)),
+            before.onlineIds + fresh.ids, before.retried,
+        )
+        pending = next
+        PlaybackSessionFactory(api.urls)
+            .create(next.movie, next.options, next.catalog, ticket, sessionId, local = library::copy, onlineIds = next.onlineIds)
     }
 
     suspend fun onResult(result: PlayerResult?) {
         val finished = pending
         pending = null
+        SeasonLoader.close()
         var relaunched = false
         try {
-            if (result == null) {
+            if (result != null && reporter.isAbandoned(result.sessionId)) {
+                // 播放期间换了账号，结果与当前账号无关。
+            } else if (result == null) {
                 message("播放器异常退出，未返回播放状态")
             } else if (result.authExpired) {
                 tickets.invalidate()

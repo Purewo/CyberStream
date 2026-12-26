@@ -98,6 +98,7 @@ class AudioTranscodeStream:
     closed: bool = False
     preserve_cache_on_close: bool = False
     _close_callback: object = None
+    owner_user_id: int | None = None
 
     def close(self):
         if callable(self._close_callback):
@@ -314,10 +315,12 @@ class _AudioTranscodeRangeCache:
 _range_cache = _AudioTranscodeRangeCache()
 
 
-def start_audio_transcode_diagnostics(resource_id, session_id=None, options=None, input_url=None, stream_key=None):
-    diagnostic_id = stream_key or build_audio_transcode_stream_key(resource_id, session_id)
+def start_audio_transcode_diagnostics(
+    resource_id, session_id=None, options=None, input_url=None, stream_key=None, *, owner_user_id=None,
+):
+    diagnostic_id = stream_key or build_audio_transcode_stream_key(resource_id, session_id, owner_user_id=owner_user_id)
     if not diagnostic_id:
-        diagnostic_id = build_anonymous_audio_transcode_stream_key(resource_id or "unknown")
+        diagnostic_id = build_anonymous_audio_transcode_stream_key(resource_id or "unknown", owner_user_id=owner_user_id)
 
     now = time.time()
     started_monotonic = time.monotonic()
@@ -332,8 +335,9 @@ def start_audio_transcode_diagnostics(resource_id, session_id=None, options=None
         "closed_at": None,
         "closed_reason": None,
         "_started_monotonic": started_monotonic,
+        "_owner_user_id": owner_user_id,
         "input": {
-            "url": _safe_diagnostic_url(input_url),
+            "url": _safe_diagnostic_url(input_url) if owner_user_id is None else None,
             "scheme": urlparse(str(input_url or "")).scheme or None,
             "is_http": _should_proxy_http_input(input_url),
         },
@@ -439,11 +443,13 @@ def finish_audio_transcode_diagnostics(diagnostic_id, reason="closed", **fields)
     )
 
 
-def get_audio_transcode_diagnostics(resource_id=None, session_id=None):
+def get_audio_transcode_diagnostics(resource_id=None, session_id=None, *, owner_user_id=None):
     resource_id = str(resource_id) if resource_id else None
     with _diagnostics_lock:
         items = []
         for entry in _diagnostics.values():
+            if entry.get("_owner_user_id") != owner_user_id:
+                continue
             if resource_id and entry.get("resource_id") != resource_id:
                 continue
             if session_id and entry.get("session_id") != session_id:
@@ -532,11 +538,16 @@ class _AudioTranscodeHttpInputProxy:
         range_cache_bytes=DEFAULT_AUDIO_TRANSCODE_RANGE_CACHE_BYTES,
         resource_id=None,
         diagnostic_id=None,
+        owner_user_id=None,
+        resource_location=None,
     ):
         self.source_url = source_url
         self.resource_id = str(resource_id) if resource_id else None
         self.diagnostic_id = diagnostic_id
-        self.cache_key = _build_input_range_cache_key(source_url, resource_id=self.resource_id)
+        self.cache_key = _build_input_range_cache_key(
+            source_url, resource_id=self.resource_id, owner_user_id=owner_user_id,
+            resource_location=resource_location,
+        )
         self.connect_timeout_seconds = max(1, int(connect_timeout_seconds or DEFAULT_HTTP_INPUT_PROXY_CONNECT_TIMEOUT_SECONDS))
         self.read_timeout_seconds = max(1, int(read_timeout_seconds or DEFAULT_AUDIO_TRANSCODE_READ_TIMEOUT_SECONDS))
         self.chunk_size = max(1024, int(chunk_size or DEFAULT_AUDIO_TRANSCODE_CHUNK_SIZE))
@@ -1008,14 +1019,17 @@ def parse_audio_transcode_session_id(args, headers=None):
     return session_id
 
 
-def build_audio_transcode_stream_key(resource_id, session_id):
+def build_audio_transcode_stream_key(resource_id, session_id, *, owner_user_id=None):
     if not session_id:
         return None
-    return f"{resource_id}:{session_id}"
+    prefix = f"user:{owner_user_id}:" if owner_user_id is not None else ""
+    return f"{prefix}{resource_id}:{session_id}"
 
 
-def build_anonymous_audio_transcode_stream_key(resource_id):
-    return f"{resource_id}:anonymous:{uuid.uuid4().hex}"
+def build_anonymous_audio_transcode_stream_key(resource_id, *, owner_user_id=None):
+    return build_audio_transcode_stream_key(
+        resource_id, f"anonymous:{uuid.uuid4().hex}", owner_user_id=owner_user_id,
+    )
 
 
 def stop_active_audio_transcode_stream(stream_key, preserve_cache=False):
@@ -1057,6 +1071,8 @@ def record_audio_transcode_history_heartbeat(
     resource_id,
     session_id=None,
     inactive_timeout_seconds=DEFAULT_AUDIO_TRANSCODE_HISTORY_TIMEOUT_SECONDS,
+    *,
+    owner_user_id=None,
 ):
     if not resource_id:
         return 0
@@ -1065,7 +1081,7 @@ def record_audio_transcode_history_heartbeat(
     with _active_streams_lock:
         streams = list(_active_streams.values())
     for stream in streams:
-        if stream.resource_id != str(resource_id):
+        if stream.owner_user_id != owner_user_id or stream.resource_id != str(resource_id):
             continue
         if session_id and stream.session_id and stream.session_id != session_id:
             continue
@@ -1074,6 +1090,7 @@ def record_audio_transcode_history_heartbeat(
     _record_history_session_activity(
         resource_id,
         session_id=session_id,
+        owner_user_id=owner_user_id,
         timestamp=timestamp,
         inactive_timeout_seconds=inactive_timeout_seconds,
     )
@@ -1138,25 +1155,16 @@ def build_audio_transcode_command(
 
     current_options = options or AudioTranscodeOptions()
     profile = get_audio_transcode_profile(current_options.format)
-    read_timeout_us = max(1, int(read_timeout_seconds or DEFAULT_AUDIO_TRANSCODE_READ_TIMEOUT_SECONDS)) * 1000000
-
-    command = [
-        ffmpeg_path,
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_at_eof",
-        "1",
-        "-reconnect_delay_max",
-        "2",
-        "-rw_timeout",
-        str(read_timeout_us),
-    ]
+    command = [ffmpeg_path, "-hide_banner", "-nostdin", "-loglevel", "error"]
+    if urlparse(str(input_url)).scheme in {"http", "https"}:
+        read_timeout_us = max(1, int(read_timeout_seconds or DEFAULT_AUDIO_TRANSCODE_READ_TIMEOUT_SECONDS)) * 1000000
+        command.extend([
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_at_eof", "1",
+            "-reconnect_delay_max", "2",
+            "-rw_timeout", str(read_timeout_us),
+        ])
     if current_options.start_seconds > 0:
         command.extend(["-ss", _format_seconds(current_options.start_seconds)])
     if realtime_input:
@@ -1201,6 +1209,9 @@ def create_audio_transcode_stream(
     output_initial_burst_seconds=DEFAULT_AUDIO_TRANSCODE_OUTPUT_INITIAL_BURST_SECONDS,
     range_cache_enabled=DEFAULT_AUDIO_TRANSCODE_RANGE_CACHE_ENABLED,
     range_cache_bytes=DEFAULT_AUDIO_TRANSCODE_RANGE_CACHE_BYTES,
+    *,
+    owner_user_id=None,
+    resource_location=None,
 ):
     current_options = options or AudioTranscodeOptions()
     profile = get_audio_transcode_profile(current_options.format)
@@ -1243,6 +1254,8 @@ def create_audio_transcode_stream(
                 range_cache_bytes=range_cache_bytes,
                 resource_id=resource_id,
                 diagnostic_id=diagnostic_id,
+                owner_user_id=owner_user_id,
+                resource_location=resource_location,
             )
             ffmpeg_input_url = input_proxy.start()
         command = build_audio_transcode_command(
@@ -1466,6 +1479,7 @@ def create_audio_transcode_stream(
         headers=headers,
         resource_id=str(resource_id) if resource_id else None,
         session_id=session_id,
+        owner_user_id=owner_user_id,
         diagnostic_id=diagnostic_id,
         started_at=started_at,
         last_history_at=started_at,
@@ -1506,9 +1520,14 @@ def _should_proxy_http_input(input_url):
     return parsed.scheme in {"http", "https"} and parsed.hostname not in {"127.0.0.1", "localhost"}
 
 
-def _build_input_range_cache_key(input_url, resource_id=None):
+def _build_input_range_cache_key(input_url, resource_id=None, *, owner_user_id=None, resource_location=None):
     parsed = urlparse(str(input_url or ""))
-    prefix = f"{resource_id}:" if resource_id else ""
+    prefix = f"user:{owner_user_id}:" if owner_user_id is not None else ""
+    if resource_id:
+        prefix += f"{resource_id}:"
+    if resource_location is not None:
+        # A provider may identify different files by query parameters on one URL path.
+        prefix += f"{resource_location!r}:"
     if not parsed.scheme or not parsed.netloc:
         return f"{prefix}{input_url or ''}"
     return f"{prefix}{parsed._replace(query='', fragment='').geturl()}"
@@ -1519,6 +1538,8 @@ def _record_history_session_activity(
     session_id=None,
     timestamp=None,
     inactive_timeout_seconds=DEFAULT_AUDIO_TRANSCODE_HISTORY_TIMEOUT_SECONDS,
+    *,
+    owner_user_id=None,
 ):
     if not resource_id:
         return
@@ -1530,12 +1551,12 @@ def _record_history_session_activity(
     previous_resource_id = None
 
     with _history_sessions_lock:
-        for current_resource_id, last_history_at in list(_history_resources.items()):
+        for key, last_history_at in list(_history_resources.items()):
             if now - last_history_at <= timeout:
                 continue
-            stale_resource_ids.add(current_resource_id)
-            _history_resources.pop(current_resource_id, None)
-        _history_resources[resource_id] = now
+            stale_resource_ids.add(key[1])
+            _history_resources.pop(key, None)
+        _history_resources[(owner_user_id, resource_id)] = now
 
         for current_session_id, state in list(_history_sessions.items()):
             if now - state["last_history_at"] <= timeout:
@@ -1544,12 +1565,13 @@ def _record_history_session_activity(
             _history_sessions.pop(current_session_id, None)
 
         if session_id:
-            previous_state = _history_sessions.get(session_id)
+            session_key = (owner_user_id, session_id)
+            previous_state = _history_sessions.get(session_key)
             if previous_state and previous_state["resource_id"] != resource_id:
                 previous_resource_id = previous_state["resource_id"]
-                _history_resources.pop(previous_resource_id, None)
+                _history_resources.pop((owner_user_id, previous_resource_id), None)
 
-            _history_sessions[session_id] = {
+            _history_sessions[session_key] = {
                 "resource_id": resource_id,
                 "last_history_at": now,
             }
@@ -1580,8 +1602,10 @@ def _is_resource_active(resource_id, inactive_timeout_seconds=DEFAULT_AUDIO_TRAN
                 return True
 
     with _history_sessions_lock:
-        last_resource_history_at = _history_resources.get(resource_id)
-        if last_resource_history_at and now - last_resource_history_at <= timeout:
+        if any(
+            current_resource_id == resource_id and now - last_history_at <= timeout
+            for (_, current_resource_id), last_history_at in _history_resources.items()
+        ):
             return True
         for state in _history_sessions.values():
             if state["resource_id"] != resource_id:

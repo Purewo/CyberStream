@@ -179,6 +179,8 @@ def movie_image_asset_urls(movie, kind: str) -> dict:
 
     original_url = movie_image_original_url(movie, kind)
     local_url = movie_image_local_asset_url(movie, kind)
+    if _config_value("USER_MANAGEMENT_ENABLED", False):
+        original_url = None
     cdn_url = None
     if original_url:
         metadata = _load_metadata(movie.id, kind)
@@ -226,6 +228,8 @@ def _asset_public_base_url() -> str | None:
 
 
 def _public_asset_url(path: str) -> str:
+    if _config_value("USER_MANAGEMENT_ENABLED", False):
+        return path
     return f"{_asset_public_base_url() or ''}{path}"
 
 
@@ -243,7 +247,7 @@ def season_poster_asset_urls(movie, season: int, poster_url: str | None) -> dict
     local_url = _public_asset_url(f"/api/v1/movies/{movie.id}/seasons/{season}/images/poster")
     return {
         "primary_url": local_url,
-        "fallback_urls": [poster_url],
+        "fallback_urls": [] if _config_value("USER_MANAGEMENT_ENABLED", False) else [poster_url],
     }
 
 
@@ -256,6 +260,8 @@ def season_poster_original_url(movie, season: int, *, validate=False) -> str | N
 
 
 def _cdn_asset_url_from_metadata(source_url: str, metadata: dict | None) -> str | None:
+    if _config_value("USER_MANAGEMENT_ENABLED", False):
+        return None
     if not supercdn_serve_asset_urls_enabled() or not isinstance(metadata, dict):
         return None
     if metadata.get("source_url") != source_url:
@@ -621,7 +627,7 @@ def _resolve_cached_image(
             max_age_seconds=max_age_seconds,
         )
     except (MovieImageAssetError, requests.RequestException, OSError) as e:
-        if cached:
+        if cached and metadata.get("source_url") == source_url:
             return MovieImageAsset(
                 path=cached,
                 mimetype=_mimetype_for_path(cached),
@@ -847,6 +853,16 @@ def plan_movie_image_cdn_purge(movie, kind: str) -> dict:
 def sync_movie_image_asset_to_cdn(movie, kind: str, *, force=False) -> dict:
     if kind not in IMAGE_KINDS:
         raise MovieImageAssetError("Unsupported movie image kind", code=40082, http_status=400)
+
+    if _config_value("USER_MANAGEMENT_ENABLED", False):
+        return {
+            "provider": "supercdn",
+            "status": "skipped",
+            "reason": "authenticated_image",
+            "asset_type": "image",
+            "url": None,
+            "error": None,
+        }
 
     metadata = _load_metadata(movie.id, kind)
     cached = _cached_path(movie.id, kind, metadata)

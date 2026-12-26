@@ -6,7 +6,7 @@ import socket
 from urllib.parse import quote, unquote, urljoin
 import requests
 from webdav3.client import Client
-from webdav3.exceptions import ConnectionException, MethodNotSupported, NoConnection, ResponseErrorCode
+from webdav3.exceptions import ConnectionException, MethodNotSupported, NoConnection, RemoteResourceNotFound, ResponseErrorCode
 from .base import StorageProvider
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,12 @@ class WebDAVProvider(StorageProvider):
             self.list_items(relative_path)
             return True
         except Exception:
+            return False
+
+    def file_exists(self, relative_path):
+        try:
+            return not self.client.is_dir(relative_path)
+        except RemoteResourceNotFound:
             return False
 
     def health_check(self, relative_path=''):

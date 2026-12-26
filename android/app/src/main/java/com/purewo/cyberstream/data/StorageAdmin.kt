@@ -152,7 +152,7 @@ object StorageAdminParsers {
 fun ApiResult.Fail.describeStorage(fallback: String): String = when (code) {
     40015 -> "目录打不开，请检查地址、账号和目录"
     40060 -> "服务器没有启用网盘托管服务"
-    40310 -> "只有管理员可以管理资源库"
+    40310 -> "服务器没有向当前账号开放这项操作"
     40402 -> "资源库不存在，可能已被移除"
     42900 -> "服务器正在扫描，请稍后再试"
     else -> describe(fallback)

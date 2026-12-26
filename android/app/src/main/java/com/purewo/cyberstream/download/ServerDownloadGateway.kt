@@ -30,7 +30,7 @@ class ServerDownloadGateway(
     }
 
     override suspend fun subtitles(item: DownloadItem): List<JSONObject>? {
-        val fresh = api.resources(item.movie.id).getOrNull() ?: return null
+        val fresh = api.resources(item.movie.id, item.resource.season).getOrNull() ?: return null
         val resource = fresh.resource(item.id) ?: return null
         return PlaybackSessionFactory(api.urls).subtitles(resource, tickets.ensure()).objects()
     }

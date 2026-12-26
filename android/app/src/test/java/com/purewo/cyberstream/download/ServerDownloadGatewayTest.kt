@@ -5,6 +5,7 @@ import com.purewo.cyberstream.data.CyberApi
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.PlaybackTickets
 import com.purewo.cyberstream.data.Resource
+import com.purewo.cyberstream.data.SeasonServer
 import com.purewo.cyberstream.playback.PlaybackSessionFactory
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -34,6 +35,19 @@ class ServerDownloadGatewayTest {
         assertEquals("字幕", target.readText())
         server.takeRequest()
         server.takeRequest().getHeader("User-Agent")
+    }
+
+    @Test
+    fun subtitleRefreshRequestsOnlyTheEpisodesSeason() = MockWebServer().use { server ->
+        val backend = SeasonServer(mapOf(1 to listOf("a"), 2 to listOf("b")))
+        server.dispatcher = backend
+        val base = server.url("/api").toString()
+        val gateway = ServerDownloadGateway(
+            CyberApi(OkHttpClient(), { base }), PlaybackTickets({ base }) { ApiResult.Fail(404) }, downloadHttpClient(),
+        )
+        val item = DownloadItem(Resource(JSONObject("""{"id":"b","season":2}""")), Movie("m1", "沙丘"), base, 0)
+        assertEquals(emptyList<JSONObject>(), runBlocking { gateway.subtitles(item) })
+        assertEquals(listOf("/movies/m1/resources?season=2"), backend.requests)
     }
 
     @Test

@@ -1,4 +1,3 @@
-import { episodeTitle, specialTitle } from './episodeTitle';
 import React, { useEffect, useRef, useState } from 'react';
 import Navbar, { Footer } from './components/layout/Navbar';
 import { createLatestSearchRunner } from './components/layout/navbarState';
@@ -14,22 +13,25 @@ import { ContextMenu } from './components/ui/ContextMenu';
 import { ScanProgressBar } from './components/ui/ScanProgressBar';
 import { BackgroundJobProgressBar } from './components/ui/BackgroundJobProgressBar';
 import { Toaster } from './components/ui/Toaster';
-import { movieService, libraryService, userService, resourceService, storageService, ensureTicket, appendTicket } from './api';
+import { movieService, libraryService, userService, storageService, ensureTicket, ticketScope, appendTicket, invalidateTicket } from './api';
 import { authService, AuthStatus } from './api/auth';
+import { clearHomepageCache } from './features/Home';
+import { canManageLibrary, canUseCatalogAdminActions, filterManageableLibraries, isAdminAccount } from './features/accountAccess';
 import { Login } from './features/Login';
-import { getDeviceId, resolveAssetUrl } from './api/core';
+import { getDeviceId } from './api/core';
 import { getPublicUrlBase, writeClipboard, platform, getApiBase } from './platform';
 import { launchNativePlayer, needsUserAgentRewrite, pickUserAgentForRewrite } from './platform/nativePlayer';
+import { loadPlaybackGroups, toNativeResource, toNativeSeasons } from './platform/nativeResources';
+import { resolveWebPlaybackGroups, type PlaybackResourceSnapshot } from './platform/webPlaybackResources';
 import { getStyles, toast } from './utils';
 import { useGlobalHotkeys } from './hooks/useGlobalHotkeys';
-import { Movie, ViewState, PlayOptions, Resource, StorageSource } from './types';
+import { Movie, MovieResourceGroups, ViewState, PlayOptions, Resource, StorageSource } from './types';
 import { useThemeSettings } from './hooks/useThemeSettings';
 import { useUserData } from './hooks/useUserData';
 import { useAppRouting } from './hooks/useAppRouting';
 import { TMDBMatchModal } from './features/TMDBMatchModal';
 
 const App = () => {
-  const { settings, setSettings, themeName, setThemeName, currentTheme } = useThemeSettings();
   useGlobalHotkeys();
 
   // 鉴权门：null=未探测，true=可进入主体，false=要求登录。
@@ -68,6 +70,16 @@ const App = () => {
     : authStatus?.user_management_enabled
       ? `user:${authStatus.user?.id ?? authStatus.role ?? 'authenticated'}:${authStatus.auth_via ?? 'session'}`
       : 'local';
+  const { settings, setSettings, themeName, setThemeName, currentTheme } = useThemeSettings(authScopeKey);
+  const authScopeKeyRef = useRef<string | null>(authScopeKey);
+  authScopeKeyRef.current = authScopeKey;
+  const getPlaybackAuthContext = () => `${authScopeKeyRef.current ?? 'unauthenticated'}|${ticketScope()}`;
+  const currentPlaybackAuthContext = `${authScopeKey ?? 'unauthenticated'}|${ticketScope()}`;
+  const [webPlayerResources, setWebPlayerResources] = useState<PlaybackResourceSnapshot | null>(null);
+
+  useEffect(() => {
+    setWebPlayerResources(null);
+  }, [authScopeKey]);
 
   const {
     favorites, handleToggleFavorite, refreshFavorites,
@@ -97,10 +109,36 @@ const App = () => {
   } = useAppRouting();
 
 
-  // Apply user-preferred default landing on first mount.
-  // settings.homepage.defaultLanding 形如 'home' | 'libraries' | 'library' | 'library:42'。
-  // 只在首次挂载（currentView === 'home'）时跳，避免覆盖用户已经在浏览的视图。
+  const appliedLandingScopeRef = useRef<string | null>(null);
+
+  // 登录、退出或切换账号时彻底清理所有前端内存缓存和瞬态视图状态，
+  // 防止上一个账号的首页缓存、播放快照、搜索结果、打开的详情页或弹窗残留到新账号。
   useEffect(() => {
+    clearHomepageCache();
+    setWebPlayerResources(null);
+    setSelectedMovie(null);
+    setOverlayView('none');
+    setActiveLibraryId(null);
+    setSearchQuery('');
+    setSearchResults([]);
+    setPlayOptions({});
+    setContextMenu({ visible: false, x: 0, y: 0, movie: null });
+    setMetadataMovie(null);
+    setMatchMovie(null);
+    setAddToLibraryMovie(null);
+    setProfileInitialTab('IDENTITY');
+    setProfileOpenAddResource(false);
+    setCurrentView('home');
+    if (authScopeKey === null) {
+      appliedLandingScopeRef.current = null;
+    }
+  }, [authScopeKey]);
+
+  // Apply user-preferred default landing once per authenticated scope.
+  // settings.homepage.defaultLanding 形如 'home' | 'libraries' | 'library' | 'library:42'。
+  useEffect(() => {
+    if (!authScopeKey || appliedLandingScopeRef.current === authScopeKey) return;
+    appliedLandingScopeRef.current = authScopeKey;
     const landing = settings.homepage?.defaultLanding;
     if (!landing || landing === 'home') return;
     if (landing === 'libraries') {
@@ -111,9 +149,8 @@ const App = () => {
       const id = parseInt(landing.split(':')[1] || '', 10);
       if (!isNaN(id)) navigateTo('library', { libraryId: id });
     }
-    // 只在首次挂载执行；不依赖 settings/navigateTo 后续变化（避免设置改了又把用户拽回去）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authScopeKey, settings.homepage?.defaultLanding]);
 
   // PC 冷启动 splash：React mount + 首次 paint 落地后通知 Rust 关 splash 显主窗。
   // requestAnimationFrame 双套一层，确保浏览器 layout/paint 至少跑过一帧，避免
@@ -190,12 +227,17 @@ const App = () => {
     navigateTo('library', { libraryInitialType: filterLabel });
   };
   
+  const manageableLibraries = filterManageableLibraries(libraries, authStatus);
+  const activeLibrary = activeLibraryId != null ? libraries.find((l) => l.id === activeLibraryId) || null : null;
+  const canManageCatalog = canUseCatalogAdminActions(authStatus);
+  const canManageActiveLibrary = activeLibrary ? canManageLibrary(activeLibrary, authStatus) : isAdminAccount(authStatus);
+
   const handleContextMenuAction = async (action: string, movie: Movie) => {
     setContextMenu(prev => ({ ...prev, visible: false }));
     switch (action) {
        case 'add_to_library':
-         if (libraries.length === 0) {
-           toast.info("当前没有任何专辑，请先创建专辑。");
+         if (manageableLibraries.length === 0) {
+           toast.info("当前没有任何可管理的专辑，请先创建专辑。");
            navigateTo('libraries');
          } else {
            setAddToLibraryMovie(movie);
@@ -301,14 +343,8 @@ const App = () => {
     }, 0);
   };
 
-  const blockPlayIfStorageAuthExpired = async (movie: Movie, options: PlayOptions = {}) => {
-    let playResources: Resource[] = [];
-    try {
-      const groups = await movieService.getResources(String(movie.id));
-      playResources = (groups?.items || []) as Resource[];
-    } catch {
-      playResources = [];
-    }
+  const blockPlayIfStorageAuthExpired = async (movie: Movie, options: PlayOptions, groups: MovieResourceGroups | null) => {
+    let playResources: Resource[] = groups?.items || [];
     if (playResources.length === 0) {
       playResources = ((movie.resources || []) as unknown as Resource[]);
     }
@@ -332,41 +368,48 @@ const App = () => {
     }
   };
 
-  const handlePlay = async (movie: Movie, options: PlayOptions = {}) => {
-    if (await blockPlayIfStorageAuthExpired(movie, options)) {
-      return;
-    }
+  const handlePlay = async (
+    movie: Movie,
+    options: PlayOptions = {},
+    detailSnapshot?: PlaybackResourceSnapshot | null,
+  ) => {
+    const scope = ticketScope();
+    const loadGroups = (season?: number) => movieService.getResources(String(movie.id), season);
     if (!isPcRuntime) {
+      const authContext = getPlaybackAuthContext();
+      // 同一授权上下文下安全复用详情页已取到的资源快照，否则按季拉取一次并交给 Web 播放器复用。
+      const resolved = await resolveWebPlaybackGroups({
+        snapshot: detailSnapshot,
+        load: loadGroups,
+        movieId: movie.id,
+        authContext,
+        options,
+      });
+      if (getPlaybackAuthContext() !== authContext) {
+        return;
+      }
+      if (await blockPlayIfStorageAuthExpired(movie, options, resolved.groups)) {
+        return;
+      }
+      if (getPlaybackAuthContext() !== authContext) {
+        return;
+      }
+      setWebPlayerResources(resolved.snapshot);
       setPlayOptions(options);
       setOverlayView('player');
       return;
     }
-    // PC：单独走 getResources 接口拿到所有可播放资源（movie.resources
-    // 在某些列表场景下没有，详情页加载后才有 — 走 API 更稳）。然后把
-    // 所有 resource 拍扁成 NativeResourceMeta + 当前 id 一起送给 Rust。
-    let resources: import('./types').Resource[] = [];
-    let seasonsMeta: { season: number; displayTitle: string; resourceIds: string[] }[] = [];
-    try {
-      const groups = await movieService.getResources(String(movie.id));
-      resources = (groups?.items || []) as import('./types').Resource[];
-      // groups.groups.seasons[] 是后端给的"分季索引"。转成 NativeSeasonMeta
-      // 形态：每个 season 含 season 编号 / display_title / resource_ids。
-      // Rust 拿到后渲染顶部 「第 1 季 / 第 2 季」 tab，并按 resourceIds 过滤
-      // 集数网格。空数组就走单季 fallback。
-      const rawSeasons = groups?.groups?.seasons || [];
-      seasonsMeta = rawSeasons
-        .filter(sg => sg.resource_ids && sg.resource_ids.length > 0)
-        .map(sg => ({
-          season: sg.season,
-          displayTitle: sg.display_title || `第 ${sg.season} 季`,
-          resourceIds: sg.resource_ids,
-        }));
-    } catch {
-      resources = [];
+    // 授权检查和播放启动共用这一份资源列表。
+    const groups = await loadPlaybackGroups(loadGroups, options);
+    if (await blockPlayIfStorageAuthExpired(movie, options, groups)) {
+      return;
     }
+    let resources: Resource[] = groups?.items || [];
+    // Rust 用季列表渲染「第 1 季 / 第 2 季」并过滤集数网格；空数组走单季 fallback。
+    const seasonsMeta = toNativeSeasons(groups, options.season);
     if (resources.length === 0) {
       // 兜底：detail 页可能已经把 resources 塞 movie 上
-      resources = ((movie.resources || []) as unknown as import('./types').Resource[]);
+      resources = ((movie.resources || []) as unknown as Resource[]);
     }
     if (resources.length === 0) {
       toast.error('该影片没有可播放的资源');
@@ -384,173 +427,20 @@ const App = () => {
         return;
       }
     }
+    // 准备期间登录会话或后端变了：资源列表与票据不属于同一身份，放弃本次播放。
+    if (ticketScope() !== scope) return;
     // 首帧 loadfile 用的 URL：一律用原始 /stream。夸克/UC 现在也是 download
     // 原文件链路，原始 URL 就能直接播且画质最高；清晰度切换由 HUD 菜单接管。
     const url = appendTicket(movieService.getStreamUrl(currentResourceId), ticket);
 
-    // 把每条 resource 拍扁成 NativeResourceMeta：附带直链、画质标签、
-    // 大小、画质 badge。badge 由 media_info / resource_info.technical
-    // 拼接 — 命中其中之一即填，避免空标签干扰视觉。
-    //
-    // episode 抽取顺序（与 web Player.tsx 405–435 行一致）：
-    //   1. resource_info.display.episode（后端解析好的优先）
-    //   2. r.episode 顶层
-    //   3. filename 正则（S01E02 / 第X话 / EpXX / 末尾数字）
-    const extractEpisode = (r: import('./types').Resource): string | undefined => {
-      const info = (r as any).resource_info || {};
-      let n: number | string | undefined =
-        info?.display?.episode ?? r.episode;
-      if (n != null && n !== '') return String(n);
-      // 后端明确标了"电影正片"或 media_type_hint = movie 时直接返回 undefined。
-      // filename 兜底正则会把 [106.24GB] 这种文件大小标签当成集号抠出来，
-      // 导致单部电影被分成"正片 / 106"两个 tab（filename 里凡有方括号
-      // 数字都会触发，包括 [www.xxx][1080p] 这类站点 / 画质标签）。
-      const tech = info?.technical || {};
-      const editCtx = info?.metadata?.edit_context || {};
-      if (tech.flag_is_movie_feature || editCtx.media_type_hint === 'movie') {
-        return undefined;
-      }
-      const fn: string = info?.file?.filename || r.filename || '';
-      const reSxE = fn.match(/[Ss](\d+)[Ee](\d+)/);
-      if (reSxE) return reSxE[2];
-      const reSeasonEp = fn.match(/Season\s*\d+\s*Episode\s*(\d+)/i);
-      if (reSeasonEp) return reSeasonEp[1];
-      const reZh = fn.match(/第\s*(\d+)\s*[集话]/);
-      if (reZh) return reZh[1];
-      const reEp = fn.match(/(?:^|[^\w])(?:EP|Ep|ep|E|e)(?:\s*[-.]*\s*)?(\d+)/);
-      if (reEp) return reEp[1];
-      // 括号集号 (1) / （1）—— 国内站点常见命名 tang...S03 (1).mkv。
-      // 放在裸数字兜底之前，半角全角都收。
-      const reParen = fn.match(/[(（]\s*(\d{1,3})\s*[)）]/);
-      if (reParen) return reParen[1];
-      const reBare = fn.match(/(?:^|\s|-|\[)\s*(\d{1,3})(?:\s|-|\.|\]|$)/);
-      if (reBare) return reBare[1];
-      return undefined;
-    };
-    const isSeries = movie.type === 'series' || movie.type === 'tv' || movie.has_multi_season_content ||
+    const isSeries = movie.type === 'series' || movie.type === 'tv' || !!movie.has_multi_season_content ||
       seasonsMeta.length > 0 || resources.some(r => (r.resource_info?.display?.episode ?? r.episode) != null);
-    const nativeResources = await Promise.all(resources.map(async r => {
-      const tech = (r as any).resource_info?.technical || {};
-      const info: any = (r as any).resource_info || {};
-      // displayLabel 优先级和 web Player 行 1936 保持一致：
-      //   resource_info.display.title → resource_info.file.filename → r.filename
-      // r.display_label / r.filename 后端有时给空字符串，要 .filter(!empty)。
-      const number = info.display?.episode ?? r.episode;
-      const special = specialTitle(r, number, isSeries || r.season != null);
-      const displayLabel: string | undefined =
-        (info?.display?.title && String(info.display.title).trim()) ||
-        (info?.file?.filename && String(info.file.filename).trim()) ||
-        (r.display_label && String(r.display_label).trim()) ||
-        (r.filename && String(r.filename).trim()) ||
-        undefined;
-      // storage_source.name → "bilibili" / "115 网盘" 这种 badge，渲染成
-      // 大色块和源 badge 区分开（web 行 1931-1933）。
-      const storageSource: string | undefined =
-        info?.file?.storage_source?.name || undefined;
-      // 文件大小：r.size_bytes 顶层 / resource_info.file.size_bytes 都可能填。
-      const sizeBytes: number | undefined =
-        r.size_bytes || info?.file?.size_bytes || undefined;
-      const badges: string[] = [];
-      const push = (v?: string | null) => {
-        if (v && v.toUpperCase() !== 'UNKNOWN') badges.push(v);
-      };
-      push(tech.video_resolution_badge_label || r.media_info?.resolution);
-      push(tech.video_dynamic_range_label);
-      // 视频编码（HEVC/AVC）对用户决策无价值，原生播放器 badge 不再展示，
-      // 与详情页顶部技术规格行保持一致。
-      push(tech.audio_summary_label || tech.audio_codec_label || r.media_info?.audio_codec);
-      push(tech.source_label);
-      // 额外标签 (IMAX / Director's Cut 等)：详情页顶部规格行已展示；
-      // 原生播放器右侧也补上，跟外面一致。
-      if (Array.isArray(tech.extra_tags)) {
-        tech.extra_tags.forEach((t: string) => push(t));
-      }
-      // 字幕：后端 resource_info.playback.subtitles 形态多变——
-      //   - 老接口偶尔是 { items: [...] } 包裹
-      //   - 新接口直接 array
-      //   - 没字幕时可能是 null / undefined / {}
-      // 统一拍成 array 再 map，否则 .map() 在对象上会 throw。
-      const rawCandidate: any =
-        info?.playback?.subtitles
-        ?? (r as any).playback?.subtitles
-        ?? (r as any).subtitles
-        ?? [];
-      const subtitlesRaw: any[] = Array.isArray(rawCandidate)
-        ? rawCandidate
-        : Array.isArray(rawCandidate?.items)
-        ? rawCandidate.items
-        : [];
-      // mpv 在 native 进程里 sub-add 必须能直接 GET 到字幕文件，
-      // 后端给的 url 形态有三种：
-      //   - 相对路径 `/api/v1/...` 或 `/v1/...`：webview 自己拼 origin 没问题，
-      //     丢给 Rust 后 mpv 不带 host 会拒，这里要拼成 `${apiBaseHost}/api/v1/...`
-      //   - 绝对 URL 命中 /api/v1/... 路径：后端在反代后面时可能 scheme 错（实际
-      //     对外 https，Flask 内部 http），URL 直接交给 mpv 会因 scheme 不一致
-      //     连不上。这种情况只取 pathname+search，丢弃 origin，跟当前 apiBaseHost
-      //     重新拼。仅本后端 /api/v1/ 路径处理；CDN / 外部 URL 原样返回。
-      //   - 其他非 / 开头的奇怪输入：原样返回不动。
-      // 注意走 getApiBase()，让用户在「系统配置 → 后端服务器」改的 URL 立即生效
-      // （走 platform.getApiBase()，PC 端会读 localStorage 里的 cyber_pc_api_base）。
-      const resolveSubUrl = (u: string): string => {
-        return resolveAssetUrl(u) || '';
-      };
-      const subtitles = subtitlesRaw
-        .map((s: any) => ({
-          id: String(s.id ?? s.subtitle_id ?? ''),
-          url: appendTicket(resolveSubUrl(String(s.url ?? s.stream_url ?? '')), ticket),
-          label: s.label || s.match || s.filename || undefined,
-          displayName: s.display_name || undefined,
-          format: s.format || undefined,
-          isDefault: !!s.is_default,
-          language: typeof s.language === 'string'
-            ? s.language : (s.language?.label || s.language?.name || s.language?.code || undefined),
-          source: s.source || undefined,
-          providerName: s.online?.provider_name || s.online?.provider_id || undefined,
-          webPlayerSupported: s.web_player?.supported,
-        }))
-        .filter((s) => s.id && s.url);
-      // 云端转码画质：凡 cloud_transcode.supported（夸克/UC/阿里等，按字段不按
-      // 网盘名）就拉一次 streaming-qualities，把 available 档位拍扁成 qualities[]，
-      // 让 HUD 画清晰度切换菜单。不支持的资源跳过、零额外请求。失败时 qualities
-      // 为空，HUD 不显示菜单，走原始 url（PC 首帧本就默认原文件）。
-      let qualities: import('./platform/nativePlayer').NativeQualityMeta[] | undefined;
-      if (r.playback?.cloud_transcode?.supported) {
-        try {
-          const q = await resourceService.getStreamingQualities(r.id);
-          const items = (q?.items || []).filter((it) => it.available);
-          if (items.length > 0) {
-            qualities = items.map((it) => ({
-              resolution: it.resolution,
-              label: it.label,
-              url: appendTicket(resourceService.getTranscodedStreamUrl(r.id, it.resolution), ticket),
-              isDefault: it.resolution === q?.default_resolution,
-            }));
-          }
-        } catch {
-          /* 拉取失败：qualities 留 undefined，HUD 不画菜单，走原始 url */
-        }
-      }
-      return {
-        id: r.id,
-        url: appendTicket(movieService.getStreamUrl(r.id), ticket),
-        filename: r.filename,
-        displayLabel,
-        episodeTitle: number != null && String(number).trim() ? episodeTitle(r) : special,
-        qualityLabel: r.quality_label,
-        sizeBytes,
-        storageSource,
-        episode: special ? undefined : extractEpisode(r),
-        season: r.season,
-        badges,
-        subtitles,
-        qualities,
-      };
-    }));
+    const nativeResources = resources.map(r => toNativeResource(r, ticket, isSeries));
 
     // 夸克/UC 资源：后端 1.21 起把挂载固定为 download 原文件链路，/stream 就是
     // 可直接播放的原始文件（画质最高、不经转码、不耗 provider 转码资源），是 PC
     // 的首选入口。所以首帧直接用原始 url，不再覆盖成转码档。清晰度切换仍保留——
-    // qualities 已塞进 nativeResources，HUD 清晰度菜单让用户按需切到转码档。
+    // 用户打开 HUD 清晰度菜单时，播放器才为当前资源获取档位。
 
     launchNativePlayer({
       url,
@@ -583,6 +473,18 @@ const App = () => {
         overview: (movie as any).overview,
         resources: nativeResources,
         seasons: seasonsMeta.length > 0 ? seasonsMeta : undefined,
+      },
+      loadSeason: async (season) => {
+        // 播放期间退出登录、换账号或换后端后，不再往旧播放窗口补数据。
+        if (ticketScope() !== scope) return null;
+        const fresh = await loadGroups(season > 0 ? season : undefined);
+        const entry = toNativeSeasons(fresh, season).find(sg => sg.season === season);
+        if (!fresh || ticketScope() !== scope) return null;
+        const ids = new Set(entry?.resourceIds || []);
+        return {
+          resourceIds: [...ids],
+          resources: fresh.items.filter(r => ids.has(r.id)).map(r => toNativeResource(r, ticket, isSeries)),
+        };
       },
     })
       .catch((e) => {
@@ -621,13 +523,16 @@ const App = () => {
               url.searchParams.delete('force_login');
               window.history.replaceState(null, '', url.toString());
             }
+            clearHomepageCache();
+            invalidateTicket();
+            setWebPlayerResources(null);
             setAuthStatus(s);
           }}
         />
       )}
 
       {authReady && !requireLogin && (
-        <>
+        <React.Fragment key={authScopeKey ?? 'local'}>
           <div className="scanlines pointer-events-none z-[100]"></div>
           <div className="perspective-grid"></div>
 
@@ -638,46 +543,61 @@ const App = () => {
 
         <main className={`flex-1 flex flex-col w-full`}>
           <div style={{ display: overlayView === 'none' ? 'block' : 'none', flex: 1, minHeight: 0 }}>
-            {currentView === 'home' && (<Home onMovieSelect={handleMovieSelect} onViewMore={handleViewCategory} onRequestBindStorage={() => { setProfileInitialTab('RESOURCES'); setProfileOpenAddResource(true); setCurrentView('profile'); setOverlayView('none'); setTimeout(() => { if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0; }, 0); }} />)}
-            {currentView === 'library' && (<Library onMovieSelect={handleMovieSelect} initialType={settings.homepage?.libraryDefaults?.type || libraryInitialType} initialSort={settings.homepage?.libraryDefaults?.sort || 'update_time'} activeLibraryId={activeLibraryId} onRequestBind={() => { setProfileInitialTab('LIBRARIES'); setCurrentView('profile'); setOverlayView('none'); }} />)}
+            {currentView === 'home' && (<Home authScopeKey={authScopeKey} authStatus={authStatus} onMovieSelect={handleMovieSelect} onViewMore={handleViewCategory} onRequestBindStorage={() => { setProfileInitialTab('RESOURCES'); setProfileOpenAddResource(true); setCurrentView('profile'); setOverlayView('none'); setTimeout(() => { if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0; }, 0); }} />)}
+            {currentView === 'library' && (<Library authScopeKey={authScopeKey} authStatus={authStatus} activeLibrary={activeLibrary} onMovieSelect={handleMovieSelect} initialType={settings.homepage?.libraryDefaults?.type || libraryInitialType} initialSort={settings.homepage?.libraryDefaults?.sort || 'update_time'} activeLibraryId={activeLibraryId} onRequestBind={() => { setProfileInitialTab('LIBRARIES'); setCurrentView('profile'); setOverlayView('none'); }} />)}
             {currentView === 'libraries' && (<LibrariesList libraries={libraries} onSelectLibrary={(id) => { setActiveLibraryId(id); setCurrentView('library'); }} onAddLibrary={() => setCurrentView('add_library')} />)}
-            {currentView === 'add_library' && (<AddLibraryWizard onCancel={() => setCurrentView('libraries')} onSuccess={() => {
+            {currentView === 'add_library' && (<AddLibraryWizard authStatus={authStatus} onCancel={() => setCurrentView('libraries')} onSuccess={() => {
               refreshLibraries();
               setCurrentView('libraries');
             }} />)}
             {currentView === 'leaderboard' && (<Leaderboard onMovieSelect={handleMovieSelect} />)} 
             {currentView === 'history' && (<HistoryPage history={history} onMovieSelect={handleMovieSelect} onClearHistory={handleClearHistory} onDeleteHistoryItem={handleDeleteHistoryItem} />)} 
             {currentView === 'profile' && (<ProfilePage initialTab={profileInitialTab} initialOpenAddResource={profileOpenAddResource} onConsumeOpenAddResource={() => setProfileOpenAddResource(false)} settings={settings} setSettings={setSettings} favorites={favorites} onToggleFavorite={handleToggleFavorite} onMovieSelect={handleMovieSelect} onEditMetadata={setMetadataMovie} currentTheme={themeName} setTheme={setThemeName} libraries={libraries} onRefreshLibraries={refreshLibraries} vaultState={vaultState} vaultLoading={vaultLoading} vaultError={vaultError} onRefreshVaultStatus={refreshVaultStatus} onRefreshFavorites={refreshFavorites} authStatus={authStatus} onLoggedOut={async () => {
+              clearHomepageCache();
+              invalidateTicket();
+              setWebPlayerResources(null);
               const fresh = await authService.getStatus();
               if (fresh) setAuthStatus(fresh);
               else setAuthStatus(prev => prev ? { ...prev, authenticated: false, user: null, role: null, auth_via: null } : prev);
               setCurrentView('home');
             }} />)}
             {currentView === 'search' && (<SearchResults query={searchQuery} results={searchResults} onMovieSelect={handleMovieSelect} />)} 
-            {currentView === 'review' && (<ReviewWorkbench onMovieSelect={handleMovieSelect} onEditMetadata={setMetadataMovie} />)}
+            {currentView === 'review' && canManageCatalog && (<ReviewWorkbench onMovieSelect={handleMovieSelect} onEditMetadata={setMetadataMovie} />)}
           </div>
           
           {overlayView === 'detail' && selectedMovie && (
             <MovieDetail 
               movie={selectedMovie} history={history} onBack={() => {
+              setWebPlayerResources(null);
               setOverlayView('none');
               setTimeout(() => { if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = savedScroll; }, 0);
             }} 
-              onPlay={(options = {}) => handlePlay(selectedMovie, options)}
-              onMovieSelect={handleMovieSelect} 
+              onPlay={(options = {}, resourceSnapshot) => handlePlay(selectedMovie, options, resourceSnapshot)}
+              onMovieSelect={(nextMovie) => {
+                setWebPlayerResources(null);
+                handleMovieSelect(nextMovie);
+              }}
               isFavorite={favorites.some(f => f.id === selectedMovie.id)} 
               onToggleFavorite={handleToggleFavorite} 
               onUpdateMovie={(updatedMovie) => {
                 setSelectedMovie(updatedMovie);
               }}
+              authContext={currentPlaybackAuthContext}
             />
           )} 
           
           {overlayView === 'player' && selectedMovie && !isPcRuntime && (
-            <Player movie={selectedMovie} initialOptions={playOptions} onBack={() => {
+            <Player
+              movie={selectedMovie}
+              initialOptions={playOptions}
+              initialResources={webPlayerResources}
+              authContext={currentPlaybackAuthContext}
+              onBack={() => {
+                setWebPlayerResources(null);
                 setOverlayView('detail');
                 refreshHistory();
-            }} />
+              }}
+            />
           )}
           
           {overlayView !== 'player' && <Footer />} 
@@ -691,6 +611,8 @@ const App = () => {
         y={contextMenu.y} 
         movie={contextMenu.movie} 
         activeLibraryId={currentView === 'library' ? activeLibraryId : null}
+        canManageCatalog={canManageCatalog}
+        canManageActiveLibrary={canManageActiveLibrary}
         isFavorite={contextMenu.movie ? favorites.some(f => f.id === contextMenu.movie!.id) : false}
         onClose={() => setContextMenu(prev => ({ ...prev, visible: false }))}
         onAction={handleContextMenuAction}
@@ -700,7 +622,7 @@ const App = () => {
       {addToLibraryMovie && (
         <AddToLibraryModal
           movie={addToLibraryMovie}
-          libraries={libraries}
+          libraries={manageableLibraries}
           onClose={() => setAddToLibraryMovie(null)}
           onAdded={() => {
             // Optional: trigger library refresh if we want, but it's okay not to
@@ -753,7 +675,7 @@ const App = () => {
 
       {/* Global Notification System */}
       <Toaster />
-        </>
+        </React.Fragment>
       )}
     </div>
   );

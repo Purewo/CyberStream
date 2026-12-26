@@ -1,6 +1,7 @@
 """Persistence and authentication for CyberStream's MCP endpoint."""
 
 import hashlib
+import json
 import re
 import secrets
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ class McpPrincipal:
     target_user_id: int | None = None
     scopes: frozenset[str] | None = None
     tool_scope: str | None = None
+    credential_hash: str | None = None
 
 
 def now_utc():
@@ -67,8 +69,8 @@ def initialize_mcp_config():
         db.session.commit()
 
 
-def get_config():
-    return db.session.get(McpConfig, 1)
+def get_config(*, lock=False):
+    return db.session.get(McpConfig, 1, with_for_update=lock, populate_existing=lock)
 
 
 def _access_key(user):
@@ -103,6 +105,26 @@ def scopes_available_to(user):
     return available_scopes(admin=user is None or user.is_admin(), account_mode=is_user_management_enabled())
 
 
+def token_scope_revision(access, available):
+    return _digest(json.dumps([
+        access.token_hash, access.token_scope_revision, access.token_scopes, access.enabled, available,
+    ]))
+
+
+def update_token_scopes(access, scopes, available, vault_pin_version):
+    # Keep scopes outside the editor's current role and scopes from newer versions.
+    stored = access.token_scopes
+    if stored is None:
+        stored = effective_scopes(access, available)
+    if not isinstance(stored, (list, tuple)):
+        stored = ()
+    updated = [scope for scope in stored if scope not in available or scope in scopes]
+    updated.extend(scope for scope in scopes if scope not in updated)
+    access.token_scopes = updated
+    access.vault_pin_version = vault_pin_version
+    access.token_scope_revision = secrets.token_hex(16)
+
+
 def issue_token(access, vault_pin_version=None, scopes=None):
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     fingerprint = _digest(token)
@@ -135,9 +157,10 @@ def revoke_token(access):
     access.token_last_used_at = None
     access.vault_pin_version = None
     access.token_scopes = None
+    access.token_scope_revision = None
 
 
-def authenticate_transport(token, settings):
+def authenticate_transport(token, settings, *, record_usage=True):
     """Authenticate the Bearer credential on every request, independent of its session ID."""
     if not token:
         return None
@@ -163,11 +186,13 @@ def authenticate_transport(token, settings):
     principal = McpPrincipal(
         user.id if user else None, user.role if user else User.ROLE_ADMIN, "mcp_token",
         vault_pin_version=access.vault_pin_version if PRIVATE_FAVORITES in scopes else None,
-        scopes=scopes,
+        scopes=scopes, credential_hash=fingerprint,
     )
     g.current_user = user
     g.auth_role = principal.role
     g.auth_via = principal.auth_via
+    if not record_usage:
+        return principal, fingerprint
     changed = db.session.execute(
         update(McpAccess)
         .where(McpAccess.scope_key == access.scope_key, McpAccess.token_hash == fingerprint, McpAccess.enabled.is_(True))

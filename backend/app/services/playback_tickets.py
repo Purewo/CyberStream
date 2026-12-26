@@ -117,7 +117,7 @@ def issue_admin_playback_ticket(ttl_seconds=None):
 
 def validate_playback_ticket(ticket):
     raw = str(ticket or "").strip()
-    if "." not in raw:
+    if not raw.isascii() or "." not in raw:
         raise PlaybackTicketError("Invalid playback ticket")
     body, signature = raw.rsplit(".", 1)
     if not body or not signature or not hmac.compare_digest(signature, _sign(body)):

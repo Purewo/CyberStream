@@ -3,7 +3,9 @@ import hashlib
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from threading import Barrier
 
 import pytest
 from sqlalchemy import inspect
@@ -23,6 +25,8 @@ ADMIN_TOKEN = "example-admin-api-token"
 ORIGIN = "https://frontend.example.test"
 COPY = f"{MCP}/me/token/copy"
 COPY_HEADERS = {"Origin": ORIGIN, "X-Cyber-MCP-Copy": "1"}
+SCOPES = f"{MCP}/me/token/scopes"
+SCOPE_HEADERS = {"Origin": ORIGIN, "X-Cyber-MCP-Scopes": "1"}
 
 
 def make_app(**overrides):
@@ -113,6 +117,119 @@ def tool_names(client, headers):
     return {entry["name"] for entry in rpc(client, "tools/list", headers=headers).json["result"]["tools"]}
 
 
+def test_scope_management_requires_owner_session_and_valid_requests():
+    app = make_app(MCP_ENABLED=True)
+    owner, _ = session_client(app, "scope-owner")
+    other, _ = session_client(app, "scope-other", User.ROLE_ADMIN)
+    anonymous = app.test_client()
+    token = issue(owner, scopes=["catalog_read"])
+    state = owner.get(SCOPES).json["data"]
+    assert state["personal_status"]["token_scope_edit_supported"]
+    assert other.get(SCOPES).json["code"] == 40481
+    payload = {"scopes": ["resource_path_migrate"], "revision": state["revision"]}
+    assert other.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).json["code"] == 40481
+    for method in ("GET", "PATCH"):
+        for client, credential, code in (
+            (anonymous, {}, 40100),
+            (owner, bearer(token), 40180),
+            (owner, bearer(ADMIN_TOKEN), 40100),
+        ):
+            response = client.open(SCOPES, method=method, json=payload, headers={**SCOPE_HEADERS, **credential})
+            assert response.status_code == 401 and response.json["code"] == code
+
+    for headers in ({}, {"Origin": ORIGIN}, {**SCOPE_HEADERS, "Origin": "https://untrusted.example.test"}):
+        assert owner.patch(SCOPES, json=payload, headers=headers).json["code"] == 40385
+    assert owner.patch(SCOPES + "?user_id=2", json=payload, headers=SCOPE_HEADERS).json["code"] == 40080
+    for scopes in (["new_unknown_scope"], ["catalog_read", "catalog_read"], [["catalog_read"]]):
+        assert owner.patch(SCOPES, json={**payload, "scopes": scopes}, headers=SCOPE_HEADERS).json["code"] == 40080
+    assert owner.patch(SCOPES, json={**payload, "scopes": ["library_manage"]}, headers=SCOPE_HEADERS).json["code"] == 40310
+    assert owner.get(SCOPES).json["data"]["revision"] == state["revision"]
+
+
+def test_edit_legacy_scope_preserves_identity_and_requires_vault_unlock():
+    app = make_app(MCP_ENABLED=True)
+    owner, user_id = session_client(app, "legacy-owner")
+    token = issue(owner)
+    with app.app_context():
+        access = db.session.get(McpAccess, f"user:{user_id}")
+        access.token_ciphertext = None
+        db.session.commit()
+
+    before = owner.get(SCOPES).json["data"]
+    assert before["personal_status"]["token"]["legacy"]
+    requested = before["scopes"] + ["private_favorites"]
+    payload = {"scopes": requested, "revision": before["revision"]}
+    assert owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).json["code"] == 40341
+    assert owner.post("/api/v1/user/vault/password", json={"new_pin": "135790"}).status_code == 200
+    assert owner.post("/api/v1/user/vault/lock").status_code == 200
+    assert owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).json["code"] == 40342
+    assert owner.post("/api/v1/user/vault/unlock", json={"pin": "135790"}).status_code == 200
+    response = owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS)
+    assert response.status_code == 200, response.json
+    after = response.json["data"]
+    assert set(requested) == set(after["scopes"])
+    assert after["personal_status"]["token"]["vault_access_granted"]
+    assert not after["personal_status"]["token"]["legacy"]
+    assert not after["personal_status"]["token"]["can_copy"]
+
+    transport = app.test_client()
+    headers = open_session(transport, token)
+    assert not call(transport, headers, "favorites_list")["isError"]
+    response = owner.patch(SCOPES, json={"scopes": before["scopes"], "revision": after["revision"]}, headers=SCOPE_HEADERS)
+    assert response.status_code == 200
+    assert "favorites_list" not in tool_names(transport, headers)
+    assert call(transport, headers, "favorites_list")["structuredContent"]["code"] == 40310
+
+
+def test_scope_updates_observe_role_policy_and_session_changes():
+    app = make_app(MCP_ENABLED=True)
+    owner, user_id = session_client(app, "scope-manager", User.ROLE_ADMIN)
+    admin = app.test_client()
+    issue(owner, scopes=["library_manage"])
+    revision = owner.get(SCOPES).json["data"]["revision"]
+    payload = {"scopes": ["resource_path_migrate"], "revision": revision}
+    for field, code in (("allow_user_self_service", 40381), ("enabled", 40380)):
+        assert admin.patch(CONFIG, json={field: False}, headers=bearer(ADMIN_TOKEN)).status_code == 200
+        assert owner.get(SCOPES).json["code"] == code
+        assert owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).json["code"] == code
+        assert admin.patch(CONFIG, json={field: True}, headers=bearer(ADMIN_TOKEN)).status_code == 200
+    with app.app_context():
+        db.session.get(User, user_id).role = User.ROLE_USER
+        db.session.commit()
+    assert owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).json["code"] == 40983
+    fresh = owner.get(SCOPES).json["data"]
+    assert "library_manage" not in fresh["available_scopes"]
+    assert owner.patch(SCOPES, json={**payload, "revision": fresh["revision"]}, headers=SCOPE_HEADERS).status_code == 200
+    with app.app_context():
+        assert set(db.session.get(McpAccess, f"user:{user_id}").token_scopes) == {"library_manage", "resource_path_migrate"}
+        db.session.get(User, user_id).session_version += 1
+        db.session.commit()
+    assert owner.get(SCOPES).status_code == 401
+    assert owner.patch(SCOPES, json=payload, headers=SCOPE_HEADERS).status_code == 401
+
+
+def test_concurrent_scope_updates_only_save_one_revision(tmp_path):
+    app = make_app(MCP_ENABLED=True, SQLALCHEMY_DATABASE_URI=f"sqlite:///{(tmp_path / 'scope-race.db').as_posix()}")
+    owner, user_id = session_client(app, "concurrent-owner")
+    issue(owner, scopes=["catalog_read"])
+    revision = owner.get(SCOPES).json["data"]["revision"]
+    start = Barrier(2, timeout=10)
+
+    def update(scopes):
+        client = app.test_client()
+        with client.session_transaction() as cookie:
+            cookie.update(user_id=user_id, session_version=1)
+        start.wait()
+        response = client.patch(SCOPES, json={"scopes": scopes, "revision": revision}, headers=SCOPE_HEADERS)
+        return response.status_code, response.json
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = sorted(workers.map(update, [["history_sync"], ["resource_path_migrate"]]))
+    assert [status for status, _ in results] == [200, 409]
+    assert results[1][1]["code"] == 40983
+    assert owner.get(SCOPES).json["data"] == results[0][1]["data"]
+
+
 def test_token_copy_survives_restart_and_leaves_session_intact(tmp_path):
     from werkzeug.security import generate_password_hash
 
@@ -193,6 +310,7 @@ def test_token_copy_legacy_rotation_disable_and_revoke(tmp_path):
         db.engine.dispose()
     with sqlite3.connect(database) as connection:
         connection.execute("ALTER TABLE mcp_access DROP COLUMN token_ciphertext")
+        connection.execute("ALTER TABLE mcp_access DROP COLUMN token_scope_revision")
     app = make_app(**options)
     owner = app.test_client()
     with owner.session_transaction() as session:
@@ -200,6 +318,12 @@ def test_token_copy_legacy_rotation_disable_and_revoke(tmp_path):
     assert owner.post(COPY, json={}, headers=COPY_HEADERS).json["code"] == 40982
     assert not owner.get(f"{MCP}/me").json["data"]["token"]["can_copy"]
     assert rpc(owner, "ping", headers=old_headers).status_code == 200
+    old_state = owner.get(SCOPES).json["data"]
+    assert owner.patch(SCOPES, json={
+        "revision": old_state["revision"],
+        "scopes": ["history_sync", "resource_path_migrate"],
+    }, headers=SCOPE_HEADERS).status_code == 200
+    assert "resources_path_migrate" in tool_names(owner, old_headers)
     current = issue(owner, scopes=["history_sync"])
     assert rpc(owner, "ping", headers=old_headers).status_code == 401
     assert owner.post(COPY, json={}, headers=COPY_HEADERS).json["data"]["bearer_token"] == current
@@ -249,6 +373,7 @@ def test_scoped_issue_validation_rotation_and_revocation():
     assert state["scope_version"] == 1
     assert state["available_scopes"] == [
         "catalog_read", "history_sync", "subtitle_access", "private_favorites", "resource_cleanup",
+        "resource_path_migrate",
     ]
     for scopes in (None, "catalog_read", ["unknown"], ["catalog_read", "catalog_read"], [True]):
         assert viewer.post(f"{MCP}/me/token", json={"scopes": scopes}).json["code"] == 40080
@@ -522,7 +647,7 @@ def test_shared_admin_token_respects_existing_auth_opt_out():
 def test_visibility_and_personal_tools_follow_rest():
     app = make_app(MCP_ENABLED=True)
     viewer, user_id = session_client(app, "viewer")
-    other, _ = session_client(app, "other")
+    other, other_id = session_client(app, "other")
     with app.app_context():
         source = StorageSource(name="source", type="local", config={"root_path": "."})
         db.session.add(source)
@@ -537,7 +662,8 @@ def test_visibility_and_personal_tools_follow_rest():
             db.session.add_all([resource, LibrarySource(library_id=library.id, source_id=source.id, root_path=label)])
             db.session.flush()
             catalog.append((movie.id, library.id, resource.id))
-        db.session.add(UserLibraryRule(user_id=user_id, library_id=catalog[0][1], mode="allow"))
+        for uid in (user_id, other_id):
+            db.session.add(UserLibraryRule(user_id=uid, library_id=catalog[0][1], mode="allow"))
         db.session.commit()
 
     assert viewer.post("/api/v1/user/vault/password", json={"new_pin": "135790"}).status_code == 200
@@ -642,6 +768,8 @@ def test_local_mode_restricts_management_and_reserves_bearer(tmp_path):
     token = issue(client)
     assert client.get(f"{MCP}/me").json["data"]["mode"] == "local"
     assert client.get(f"{MCP}/me").json["data"]["token_copy_supported"] is False
+    assert client.get(f"{MCP}/me").json["data"]["token_scope_edit_supported"] is False
+    assert client.get(SCOPES).status_code == 401
     assert client.post(COPY, json={}, headers=COPY_HEADERS).status_code == 401
     assert client.get("/api/v1/movies", headers=bearer(token)).status_code == 401
     assert client.get(USERS).json["data"]["items"][0]["user_id"] is None
@@ -884,7 +1012,8 @@ def test_personal_resource_cleanup_filters_only_its_owner_after_reopen(tmp_path)
             )
         ]
         db.session.add_all([old, kept, secret, LibrarySource(library_id=library.id, source_id=sid, root_path="visible")])
-        db.session.add(UserLibraryRule(user_id=owner_id, library_id=library.id, mode="allow"))
+        for uid in (owner_id, other_id):
+            db.session.add(UserLibraryRule(user_id=uid, library_id=library.id, mode="allow"))
         db.session.flush()
         a, b, c = old.id, kept.id, secret.id
         db.session.add_all([

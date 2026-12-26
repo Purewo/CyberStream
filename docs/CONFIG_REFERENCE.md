@@ -279,10 +279,10 @@ CYBER_UPDATE_CDN_URL_PREFIXES=https://qwk.ccwu.cc
 示例：
 
 ```bash
-CYBER_BACKEND_PUBLIC_BASE_URL=https://cyberstream.gameuniverse.top:40160
+CYBER_BACKEND_PUBLIC_BASE_URL=https://cyberstream.example
 ```
 
-设置后，资源播放、音频转码和字幕等后端生成 URL 会返回 `https://cyberstream.gameuniverse.top:40160/api/v1/...`。
+设置后，资源播放、音频转码和字幕等后端生成 URL 会返回 `https://cyberstream.example/api/v1/...`。
 
 ### 2.11 最小 API 鉴权配置
 
@@ -420,13 +420,13 @@ SrtKu 单次搜索的总预算，默认 `12` 秒，涵盖影视搜索页、字�
 #### `CYBER_SESSION_COOKIE_SECURE` / `CYBER_SESSION_COOKIE_SAMESITE` / `CYBER_SESSION_DAYS`
 控制会话 cookie 是否只允许 HTTPS 发送、SameSite 策略，以及会话有效天数。公网 HTTPS 部署建议设置 `CYBER_SESSION_COOKIE_SECURE=true`。
 
-当前端和后端不是同站点时，例如本地前端 `http://localhost:3000` 调用公网后端 `https://cyberstream.gameuniverse.top:40160`，浏览器只有在 `CYBER_SESSION_COOKIE_SAMESITE=None` 且 `CYBER_SESSION_COOKIE_SECURE=true` 时才会在后续接口请求中发送登录 Cookie。
+当前端和后端不是同站点时，例如本地前端 `http://localhost:3000` 调用公网后端 `https://cyberstream.example`，浏览器只有在 `CYBER_SESSION_COOKIE_SAMESITE=None` 且 `CYBER_SESSION_COOKIE_SECURE=true` 时才会在后续接口请求中发送登录 Cookie。
 
 #### `CYBER_CORS_ORIGINS` / `CYBER_CORS_SUPPORTS_CREDENTIALS`
 CORS 允许来源和是否允许携带 Cookie。`CYBER_CORS_ORIGINS` 默认 `*`，可用逗号分隔多个 Origin；托管用户系统开启后应设置为官方 Web、受控 PC 客户端和明确的本地联调 Origin，例如：
 
 ```bash
-CYBER_CORS_ORIGINS=http://localhost:3000,https://cyberstream.gameuniverse.top:40160
+CYBER_CORS_ORIGINS=http://localhost:3000,https://cyberstream.example
 CYBER_CORS_SUPPORTS_CREDENTIALS=true
 ```
 

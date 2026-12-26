@@ -15,6 +15,12 @@ data class AuthStatus(
 
     /** 未启用用户管理的服务器不区分角色。 */
     val canManage get() = role == "admin" || !userManagementEnabled
+
+    /** 能否拥有自己的网盘和专辑。登录的普通账号只能管理属于自己的那部分，由后端逐项校验。 */
+    val canOwn get() = canManage || userId != null
+
+    fun canManage(library: Library): Boolean =
+        !library.isVirtual && (library.manageable ?: (canManage || library.ownerId != null && library.ownerId == userId))
 }
 
 data class UserData(
@@ -62,6 +68,9 @@ data class Movie(
 ) {
     /** 同一部剧的多季会拆成多张卡片，列表键需要带季号。 */
     val key get() = if (targetSeason != null) "$id-S$targetSeason" else id
+    /** 打开影片时应显示的季，与 [ResourceCatalog.defaultSeason] 的规则一致。未知时为空。 */
+    val entrySeason get() = targetSeason ?: (seasonCards.firstOrNull { it.season > 0 } ?: seasonCards.firstOrNull())?.season
+
     /** 该季有独立海报时优先使用，剧集总海报作兜底。 */
     fun postersFor(season: Int?): List<String> {
         val card = seasonCards.firstOrNull { it.season == season }
@@ -116,11 +125,17 @@ data class SeasonGroup(
     val overview: String?,
     val resourceIds: List<String>,
     val userData: UserData?,
+    /** 按季请求时，其他季只有编号没有资源内容，为 false。 */
+    val loaded: Boolean = true,
+    /** 后端统计的集数，未加载时用于显示。 */
+    val episodeCount: Int? = null,
 )
 
 data class ResourceCatalog(
     val resources: List<Resource>,
     val seasons: List<SeasonGroup>,
+    /** 已取过但没有可播放内容的季，不再列出。 */
+    private val emptySeasons: Set<Int> = emptySet(),
 ) {
     private val byId = resources.associateBy { it.id }
     fun resource(id: String?) = id?.let(byId::get)
@@ -128,6 +143,24 @@ data class ResourceCatalog(
     val standalone by lazy {
         val grouped = seasons.flatMapTo(HashSet()) { it.resourceIds }
         resources.filterNot { it.id in grouped }
+    }
+
+    /** 服务器目录中的全部资源编号，含尚未加载的季。 */
+    val ids by lazy { seasons.flatMapTo(resources.mapTo(HashSet()) { it.id }) { it.resourceIds } }
+
+    fun seasonOf(id: String?): SeasonGroup? = id?.let { seasons.firstOrNull { group -> it in group.resourceIds } }
+
+    /** 用新取到的一季更新目录。季列表以 [fresh] 为准，之前已加载的其他季保留。 */
+    fun merge(fresh: ResourceCatalog): ResourceCatalog {
+        val empty = emptySeasons + fresh.emptySeasons
+        val groups = fresh.seasons.filter { it.loaded || it.season !in empty }.map { group ->
+            if (group.loaded) group else seasons.firstOrNull { it.season == group.season && it.loaded } ?: group
+        }
+        val grouped = groups.flatMapTo(HashSet()) { it.resourceIds }
+        val kept = resources.filter { it.id in grouped && fresh.resource(it.id) == null }
+        val all = (fresh.resources + kept).associateBy { it.id }
+        // 播放器按资源顺序排集，保持与后端一致：先按季，再是未分季的内容。
+        return ResourceCatalog(groups.flatMap { group -> group.resourceIds.mapNotNull(all::get) } + fresh.resources.filter { it.id !in grouped }, groups, empty)
     }
 
     /** 目标季优先，其次第一个正片季，最后才是特别篇。 */
@@ -153,7 +186,12 @@ data class Library(
     val name: String,
     val description: String?,
     val movieCount: Int?,
+    /** 后端生成的专辑（如收藏），不能手动管理。 */
     val isVirtual: Boolean,
+    /** 归属账号。旧后端不返回，为 null。 */
+    val ownerId: Long? = null,
+    /** 后端明确给出的管理权限，优先于归属判断。 */
+    val manageable: Boolean? = null,
 )
 
 data class FilterOptions(

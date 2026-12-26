@@ -3,8 +3,17 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { motion } from 'motion/react';
 import { ChevronLeft, Play, Pause, Volume2, VolumeX, Lock, Maximize, Minimize, BoxSelect, Scan, Activity, LayoutGrid, Server, HardDrive, Captions, Settings, Trash2, Star, Upload, ExternalLink } from 'lucide-react';
 import { Movie, PlayOptions, Episode } from '../types';
-import { movieService, userService, resourceService, getSubtitleCandidateProviderId, getSubtitleProviderLabel, summarizeOnlineSubtitleSearch, type OnlineSubtitleSearchSummary } from '../api';
+import { movieService, userService, resourceService, ticketScope, getSubtitleCandidateProviderId, getSubtitleProviderLabel, summarizeOnlineSubtitleSearch, type OnlineSubtitleSearchSummary } from '../api';
 import { getApiBase } from '../platform';
+import { loadPlaybackGroups } from '../platform/nativeResources';
+import {
+  canReusePlaybackSnapshot,
+  getHydratedSeasons,
+  isSeasonHydrated,
+  mergeResourceGroups,
+  normalizePositiveSeason,
+  type PlaybackResourceSnapshot,
+} from '../platform/webPlaybackResources';
 import { formatDuration, toast } from '../utils';
 import { SciFiProgressRing, EcgLoading } from './ui/CyberComponents';
 
@@ -12,6 +21,8 @@ interface PlayerProps {
   movie: Movie;
   onBack: () => void;
   initialOptions: PlayOptions;
+  initialResources?: PlaybackResourceSnapshot | null;
+  authContext?: string;
 }
 
 // CDN 模式下的 Tailwind 偶尔不生成 hover:text-primary 这类 var(--color-*)
@@ -50,7 +61,11 @@ const ControlIcon: React.FC<ControlIconProps> = ({ active, onClick, title, class
   );
 };
 
-export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions }) => { 
+export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions, initialResources, authContext }) => {
+  const resolvedAuthContext = authContext || ticketScope();
+  const authContextRef = useRef<string>(resolvedAuthContext);
+  authContextRef.current = resolvedAuthContext;
+  const loadedSeasonsRef = useRef<Set<number>>(new Set());
   const videoRef = useRef<HTMLVideoElement>(null); 
   const videoContainerRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -71,6 +86,11 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
   const [resourceGroups, setResourceGroups] = useState<import('../types').MovieResourceGroups | null>(null);
   const [currentEpisode, setCurrentEpisode] = useState<import('../types').Resource | null>(null); 
   const [loading, setLoading] = useState(true); 
+  const [resourceLoadError, setResourceLoadError] = useState(false);
+  const [resourceRetryTick, setResourceRetryTick] = useState(0);
+  const [seasonLoading, setSeasonLoading] = useState(false);
+  const [seasonLoadError, setSeasonLoadError] = useState<number | null>(null);
+  const [seasonRetryTick, setSeasonRetryTick] = useState(0);
   const [isBuffering, setIsBuffering] = useState(false);
   const [progress, setProgress] = useState(0); 
   const [seekOnLoad, setSeekOnLoad] = useState<number | null>(null);
@@ -284,29 +304,111 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
 
   useEffect(() => { 
     if (!movie) return; 
-    setLoading(true); 
+    let cancelled = false;
+    const requestAuthContext = authContextRef.current;
+    const requestTicketScope = ticketScope();
 
-    movieService.getResources(movie.id).then(resData => {
-      if (resData) {
-        setResourceGroups(resData);
-        
-        let targetRes: import('../types').Resource | undefined;
-        if (initialOptions?.resourceId) {
-          targetRes = resData.items.find(r => r.id === initialOptions.resourceId);
-        }
-        
-        if (targetRes) {
-          setCurrentEpisode(targetRes);
-          setIsPlaying(true);
-        } else if (resData.items.length > 0) {
-          setCurrentEpisode(resData.items[0]);
-          setIsPlaying(true);
-        }
+    const applyResourceGroups = (
+      resData: import('../types').MovieResourceGroups,
+      requestedSeason?: number,
+    ) => {
+      setResourceGroups(resData);
+      loadedSeasonsRef.current = getHydratedSeasons(resData, requestedSeason);
+      setResourceLoadError(false);
+      setSeasonLoadError(null);
+
+      let targetRes: import('../types').Resource | undefined;
+      if (initialOptions?.resourceId) {
+        targetRes = resData.items.find(r => r.id === initialOptions.resourceId);
       }
+
+      if (targetRes) {
+        setCurrentEpisode(targetRes);
+        setIsPlaying(true);
+      } else if (resData.items.length > 0) {
+        setCurrentEpisode(resData.items[0]);
+        setIsPlaying(true);
+      }
+      setLoading(false);
+    };
+
+    if (
+      resourceRetryTick === 0 &&
+      canReusePlaybackSnapshot(initialResources, {
+        movieId: movie.id,
+        authContext: requestAuthContext,
+        resourceId: initialOptions?.resourceId,
+        season: initialOptions?.season,
+      })
+    ) {
+      applyResourceGroups(initialResources.groups, initialResources.requestedSeason);
+      return;
+    }
+
+    setLoading(true);
+    setResourceLoadError(false);
+
+    loadPlaybackGroups(
+      (season) => movieService.getResources(movie.id, season),
+      initialOptions || {},
+    ).then(resData => {
+      if (cancelled || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
+      if (resData) {
+        const hydratedSeason = (resData as any).summary?.selected_season ?? normalizePositiveSeason(initialOptions?.season);
+        applyResourceGroups(resData, hydratedSeason);
+      } else {
+        setResourceLoadError(true);
+        setLoading(false);
+      }
+    }).catch(() => {
+      if (cancelled || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
+      setResourceLoadError(true);
       setLoading(false);
     });
 
-  }, [movie, initialOptions]); 
+    return () => { cancelled = true; };
+  }, [movie, initialOptions, initialResources, resourceRetryTick]);
+
+  // 切季时按需补拉未加载季，保留登出/换账号/换后端隔离与失败重试。
+  useEffect(() => {
+    if (typeof activeSeason !== 'number' || !resourceGroups) {
+      setSeasonLoading(false);
+      setSeasonLoadError(null);
+      return;
+    }
+    if (isSeasonHydrated(resourceGroups, activeSeason, loadedSeasonsRef.current)) {
+      setSeasonLoading(false);
+      setSeasonLoadError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const requestAuthContext = authContextRef.current;
+    const requestTicketScope = ticketScope();
+    setSeasonLoading(true);
+    setSeasonLoadError(null);
+
+    movieService.getResources(movie.id, normalizePositiveSeason(activeSeason)).then((fresh) => {
+      if (cancelled || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
+      if (!fresh) {
+        setSeasonLoadError(activeSeason);
+        setSeasonLoading(false);
+        return;
+      }
+      setResourceGroups((prev) => mergeResourceGroups(prev, fresh));
+      loadedSeasonsRef.current.add(activeSeason);
+      for (const s of getHydratedSeasons(fresh, normalizePositiveSeason(activeSeason))) {
+        loadedSeasonsRef.current.add(s);
+      }
+      setSeasonLoading(false);
+    }).catch(() => {
+      if (cancelled || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
+      setSeasonLoadError(activeSeason);
+      setSeasonLoading(false);
+    });
+
+    return () => { cancelled = true; };
+  }, [activeSeason, movie.id, resourceGroups, seasonRetryTick]);
   
   useEffect(() => {
     if (resourceGroups && currentEpisode && activeSeason === null) {
@@ -1311,6 +1413,24 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
     }
   };
 
+  const refreshCurrentEpisodeResources = async (targetResourceId: string) => {
+    const requestAuthContext = authContextRef.current;
+    const requestTicketScope = ticketScope();
+    const episodeSeason = normalizePositiveSeason(
+      currentEpisode?.resource_info?.display?.season ?? currentEpisode?.season,
+    );
+    const resData = await movieService.getResources(movie.id, episodeSeason);
+    if (!resData || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) {
+      return null;
+    }
+    const updatedEp = resData.items.find((r: import('../types').Resource) => r.id === targetResourceId);
+    setResourceGroups((prev) => mergeResourceGroups(prev, resData));
+    if (updatedEp) {
+      setCurrentEpisode(updatedEp);
+    }
+    return updatedEp || null;
+  };
+
   const handleBindSubtitle = async (candidate: any) => {
     if (!currentEpisode) return;
     const candidateId = candidate?.id || candidate?.candidate_id;
@@ -1321,18 +1441,11 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
           : (candidateId.startsWith('srtku:') ? 0 : undefined);
         await movieService.bindOnlineSubtitle(currentEpisode.id, candidateId, downloadIndex);
         // Refresh episode resources to get the new subtitle
-        const resData = await movieService.getResources(movie.id);
-        if (resData) {
-            const updatedEp = resData.items.find((r: import('../types').Resource) => r.id === currentEpisode.id);
-            if (updatedEp) {
-                setCurrentEpisode(updatedEp);
-                setResourceGroups(resData);
-                if (previewSubtitleCandidateId === candidateId && previewSubtitleBlobUrl) {
-                    URL.revokeObjectURL(previewSubtitleBlobUrl);
-                    setPreviewSubtitleBlobUrl(null);
-                    setPreviewSubtitleCandidateId(null);
-                }
-            }
+        const updatedEp = await refreshCurrentEpisodeResources(currentEpisode.id);
+        if (updatedEp && previewSubtitleCandidateId === candidateId && previewSubtitleBlobUrl) {
+            URL.revokeObjectURL(previewSubtitleBlobUrl);
+            setPreviewSubtitleBlobUrl(null);
+            setPreviewSubtitleCandidateId(null);
         }
         setIsSearchingSubtitles(false);
     } catch (e) {
@@ -1349,14 +1462,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
         if (activeSubtitleId === subtitleId) {
             setActiveSubtitleId(null);
         }
-        const resData = await movieService.getResources(movie.id);
-        if (resData) {
-            const updatedEp = resData.items.find((r: import('../types').Resource) => r.id === currentEpisode.id);
-            if (updatedEp) {
-                setCurrentEpisode(updatedEp);
-                setResourceGroups(resData);
-            }
-        }
+        await refreshCurrentEpisodeResources(currentEpisode.id);
     } catch (e) {
         console.error("Failed to delete subtitle", e);
     }
@@ -1367,14 +1473,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
     if (!currentEpisode) return;
     try {
         await movieService.setDefaultSubtitle(currentEpisode.id, subtitleId);
-        const resData = await movieService.getResources(movie.id);
-        if (resData) {
-            const updatedEp = resData.items.find((r: import('../types').Resource) => r.id === currentEpisode.id);
-            if (updatedEp) {
-                setCurrentEpisode(updatedEp);
-                setResourceGroups(resData);
-            }
-        }
+        await refreshCurrentEpisodeResources(currentEpisode.id);
     } catch (e) {
         console.error("Failed to set default subtitle", e);
     }
@@ -1385,14 +1484,7 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
     const file = event.target.files[0];
     try {
         await movieService.uploadSubtitle(currentEpisode.id, file, true);
-        const resData = await movieService.getResources(movie.id);
-        if (resData) {
-            const updatedEp = resData.items.find((r: import('../types').Resource) => r.id === currentEpisode.id);
-            if (updatedEp) {
-                setCurrentEpisode(updatedEp);
-                setResourceGroups(resData);
-            }
-        }
+        await refreshCurrentEpisodeResources(currentEpisode.id);
     } catch (e) {
         console.error("Failed to upload subtitle", e);
     } finally {
@@ -1648,7 +1740,20 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
                     </div>
                 )}
             </>
-            ) : <div className="text-red-500">资源不可用</div>)}
+            ) : (
+                <div className="flex flex-col items-center gap-3 text-center">
+                    <div className="text-red-500">{resourceLoadError ? '资源列表加载失败' : '资源不可用'}</div>
+                    {resourceLoadError && (
+                        <button
+                            type="button"
+                            onClick={() => setResourceRetryTick((t) => t + 1)}
+                            className="px-4 py-1.5 text-xs font-['Orbitron'] rounded border border-primary/60 text-primary hover:bg-primary/10 transition-colors"
+                        >
+                            重试加载
+                        </button>
+                    )}
+                </div>
+            ))}
 
             {!isLocked && (<div 
                 onMouseEnter={() => setIsHoveringControls(true)}
@@ -2265,8 +2370,27 @@ export const Player: React.FC<PlayerProps> = ({ movie, onBack, initialOptions })
 
                     <div className="flex justify-between items-center text-xs text-gray-400 font-['Orbitron']">
                         <span>{activeSeason === 'standalone' ? '正片' : 'Episodes'}</span>
-                        <span>{totalEps} ITEMS</span>
+                        <span>{seasonLoading ? 'LOADING...' : `${totalEps} ITEMS`}</span>
                     </div>
+
+                    {seasonLoading && totalEps === 0 && (
+                        <div className="py-6 text-center text-xs text-primary animate-pulse font-['Orbitron']">
+                            正在加载该季剧集...
+                        </div>
+                    )}
+
+                    {seasonLoadError === activeSeason && !seasonLoading && (
+                        <div className="py-4 px-3 rounded-lg border border-red-500/30 bg-red-500/10 flex items-center justify-between gap-2 text-xs text-red-300">
+                            <span>该季资源加载失败</span>
+                            <button
+                                type="button"
+                                onClick={() => setSeasonRetryTick((t) => t + 1)}
+                                className="px-2.5 py-1 rounded border border-red-400/50 text-red-200 hover:bg-red-500/20 transition-colors shrink-0"
+                            >
+                                重试
+                            </button>
+                        </div>
+                    )}
 
                     {/* Pagination Tabs */}
                     {totalPages > 1 && (

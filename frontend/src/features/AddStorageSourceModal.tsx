@@ -3,14 +3,17 @@ import { X, Server, HardDrive, Box, Globe, Network, ChevronLeft, ChevronRight, C
 import { storageService } from '../api';
 import { toast } from '../utils';
 import { shellOpen } from '../platform';
+import type { AuthStatus } from '../api/auth';
+import { filterProviderTypesForAccount, shouldShowBaseProtocols } from './accountAccess';
 
 interface AddStorageSourceModalProps {
   providerTypes: import('../types').StorageProviderType[];
+  authStatus?: AuthStatus | null;
   onClose: () => void;
   onSuccess: () => void;
 }
 
-export const AddStorageSourceModal: React.FC<AddStorageSourceModalProps> = ({ providerTypes, onClose, onSuccess }) => {
+export const AddStorageSourceModal: React.FC<AddStorageSourceModalProps> = ({ providerTypes, authStatus = null, onClose, onSuccess }) => {
   const [selectedProtocol, setSelectedProtocol] = useState<import('../types').StorageProviderType | null>(null);
   const [newSourceName, setNewSourceName] = useState('');
   const [newSourceConfig, setNewSourceConfig] = useState<Record<string, any>>({});
@@ -657,8 +660,10 @@ export const AddStorageSourceModal: React.FC<AddStorageSourceModalProps> = ({ pr
               ...PASSWORD_PROVIDER_SLUGS,
               'guangyapan',
             ]);
-            const baseProtocols = providerTypes.filter((p) => !CLOUD_DRIVE_TYPES.has(p.type));
-            const cloudDrives = providerTypes.filter((p) => CLOUD_DRIVE_TYPES.has(p.type));
+            const visibleProviders = filterProviderTypesForAccount(providerTypes, authStatus);
+            const showBaseProtocols = shouldShowBaseProtocols(authStatus);
+            const baseProtocols = visibleProviders.filter((p) => !CLOUD_DRIVE_TYPES.has(p.type));
+            const cloudDrives = visibleProviders.filter((p) => CLOUD_DRIVE_TYPES.has(p.type));
 
             const renderCard = (p: import('../types').StorageProviderType) => (
               <button
@@ -755,8 +760,12 @@ export const AddStorageSourceModal: React.FC<AddStorageSourceModalProps> = ({ pr
 
             return (
               <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-300 overflow-y-auto custom-scrollbar pr-2 pb-2">
-                {renderSection('基础协议', '本地 / 局域网 / 自架协议', baseProtocols)}
-                {renderSection('网盘挂载', '托管登录，无需手动配置 OpenList / AList', cloudDrives)}
+                {showBaseProtocols && renderSection('基础协议', '本地 / 局域网 / 自架协议', baseProtocols)}
+                {renderSection(
+                  showBaseProtocols ? '网盘挂载' : '个人网盘挂载',
+                  showBaseProtocols ? '托管登录，无需手动配置 OpenList / AList' : '扫码或授权登录本人网盘，仅本人可访问',
+                  cloudDrives,
+                )}
               </div>
             );
           })()

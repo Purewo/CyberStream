@@ -15,6 +15,7 @@ class ScrapeContext:
     library_source_id: int | None = None
     scraper_policy: dict[str, Any] = field(default_factory=dict)
     files: list[dict[str, Any]] = field(default_factory=list)
+    personal_scan: bool = False
 
 
 @dataclass

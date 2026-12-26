@@ -7,11 +7,13 @@ from flask import current_app, g, has_request_context, request, session
 from sqlalchemy import inspect
 
 from backend.app.extensions import db
+from backend.app.storage.authorization import is_personal_storage_endpoint
 from backend.app.utils.response import api_error
 
 ADMIN_ROLE = "admin"
 MCP_INTERNAL_PRINCIPAL = "cyberstream.mcp.principal"
 _MCP_INTERNAL_MARKER = object()
+RESOURCE_MIGRATION_ENDPOINTS = {"library.migrate_resource_path", "library.migrate_resource_path_prefix"}
 
 
 UUID_PATTERN = r"[0-9a-fA-F-]{36}"
@@ -100,11 +102,14 @@ RESOURCE_PATH_PATTERNS = (
     re.compile(
         rf"^/api/v1/resources/(?P<id>{UUID_PATTERN})/"
         r"(?:stream|streaming-qualities|stream-transcoded|external-playback|audio-transcode|"
-        r"audio-transcode/diagnostics|subtitle-settings|subtitles/online/(?:search|download|bind)|subtitles/[^/]+)$"
+        r"audio-transcode/diagnostics|subtitle-settings|subtitles/online/(?:search|download|bind)|"
+        r"subtitles/[^/]+(?:/default)?)$"
     ),
 )
 
 PLAYBACK_TICKET_GET_PATTERNS = (
+    re.compile(rf"^/api/v1/movies/{UUID_PATTERN}/images/(?:poster|backdrop)$"),
+    SEASON_POSTER_GET_PATTERN,
     re.compile(
         rf"^/api/v1/resources/{UUID_PATTERN}/"
         r"(?:stream|streaming-qualities|stream-transcoded|audio-transcode|subtitles/online/search)$"
@@ -112,6 +117,7 @@ PLAYBACK_TICKET_GET_PATTERNS = (
 )
 
 PLAYBACK_TICKET_POST_PATTERNS = (
+    re.compile(r"^/api/v1/user/history$"),
     re.compile(rf"^/api/v1/resources/{UUID_PATTERN}/subtitles/online/(?:download|bind)$"),
 )
 
@@ -120,9 +126,30 @@ PLAYBACK_TICKET_DELETE_PATTERNS = (
 )
 
 LIBRARY_PATH_PATTERNS = (
-    re.compile(r"^/api/v1/libraries/(?P<id>\d+)(?:$|/(?:movies|featured|recommendations|filters))"),
+    re.compile(r"^/api/v1/libraries/(?P<id>\d+)/(?:movies|featured|recommendations|filters)$"),
 )
 
+PERSONAL_LIBRARY_METHODS = {
+    "libraries.create_library": {"POST"},
+    "libraries.update_library": {"PATCH"},
+    "libraries.delete_library": {"DELETE"},
+    "libraries.list_library_sources": {"GET"},
+    "libraries.bind_library_source": {"POST"},
+    "libraries.update_library_source": {"PATCH"},
+    "libraries.delete_library_source": {"DELETE"},
+    "libraries.trigger_library_scan": {"POST"},
+    "libraries.list_library_shares": {"GET"},
+    "libraries.share_library": {"POST"},
+    "libraries.revoke_library_share": {"DELETE"},
+    "system.get_scan_status": {"GET"},
+}
+
+SUBTITLE_WRITE_METHODS = {
+    "player.bind_resource_online_subtitle": "POST",
+    "player.upload_resource_subtitle_file": "POST",
+    "player.set_resource_default_subtitle": "POST",
+    "player.delete_resource_subtitle": "DELETE",
+}
 
 def _configured_token():
     token = str(current_app.config.get("API_TOKEN") or "").strip()
@@ -278,7 +305,9 @@ def get_mcp_internal_principal():
 
 def _require_mcp_tool_principal(principal):
     from backend.app.models import User
-    from backend.app.services.mcp_scopes import ADMIN_SCOPES, PRIVATE_FAVORITES, RESOURCE_CLEANUP, USER_MANAGE
+    from backend.app.services.mcp_scopes import (
+        ADMIN_SCOPES, PRIVATE_FAVORITES, RESOURCE_CLEANUP, RESOURCE_PATH_MIGRATE, USER_MANAGE,
+    )
 
     if principal.user_id is not None:
         user = db.session.get(User, principal.user_id)
@@ -296,6 +325,10 @@ def _require_mcp_tool_principal(principal):
             principal.tool_scope in ADMIN_SCOPES and not is_admin_request()
         ):
             return api_error(code=40310, msg="MCP scope permission required", http_status=403)
+    if request.endpoint in RESOURCE_MIGRATION_ENDPOINTS and request.method == "POST":
+        if principal.target_user_id is not None or (scoped and principal.tool_scope != RESOURCE_PATH_MIGRATE):
+            return api_error(code=40310, msg="MCP scope permission required", http_status=403)
+        return None  # The migration plan authorizes each resource and both locations.
     if principal.target_user_id is not None:
         if not is_admin_request() or not is_user_management_enabled() or (
             scoped and USER_MANAGE not in principal.scopes
@@ -324,7 +357,7 @@ def _require_mcp_tool_principal(principal):
     if request.endpoint == "storage.create_magnet_offline_download" and not g.current_user:
         return api_error(code=40100, msg="An authenticated personal account is required", http_status=401)
     if request.endpoint == "library.delete_resource_indexes" and principal.tool_scope == RESOURCE_CLEANUP:
-        return None  # The route authorizes each resource for this account.
+        return _enforce_visibility_for_normal_user()  # Scope each resource in the batch.
     if is_admin_request() or _is_user_management_public_request():
         return None
     if request.endpoint != "storage.create_magnet_offline_download" and not _normal_user_can_access_route():
@@ -358,18 +391,20 @@ def _load_session_user():
     return True
 
 
-def _authenticate_playback_ticket():
+def _is_playback_ticket_request():
     if "ticket" not in request.args:
-        return False, None
+        return False
     if request.method == "GET":
-        allowed = any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_GET_PATTERNS)
-    elif request.method == "POST":
-        allowed = any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_POST_PATTERNS)
-    elif request.method == "DELETE":
-        allowed = any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_DELETE_PATTERNS)
-    else:
-        allowed = False
-    if not allowed:
+        return any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_GET_PATTERNS)
+    if request.method == "POST":
+        return any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_POST_PATTERNS)
+    if request.method == "DELETE":
+        return any(pattern.match(request.path) for pattern in PLAYBACK_TICKET_DELETE_PATTERNS)
+    return False
+
+
+def _authenticate_playback_ticket():
+    if not _is_playback_ticket_request():
         return False, None
 
     from backend.app.services.playback_tickets import (
@@ -399,6 +434,14 @@ def _authenticate_playback_ticket():
 
 
 def _normal_user_can_access_route():
+    if request.method in PERSONAL_LIBRARY_METHODS.get(request.endpoint, ()):
+        return g.auth_via == "session"
+    if request.method == SUBTITLE_WRITE_METHODS.get(request.endpoint):
+        return g.auth_via in {"session", "playback_ticket"}
+    if g.auth_via == "session" and is_personal_storage_endpoint(
+        request.method, request.endpoint, request.url_rule.rule if request.url_rule else "",
+    ):
+        return True
     if request.path == "/api/v1/auth/playback-ticket" and request.method == "POST":
         return True
     if request.method == "GET":
@@ -432,8 +475,10 @@ def _enforce_visibility_for_normal_user():
         can_current_user_access_library_id,
         can_current_user_access_movie_id,
         can_current_user_access_resource_id,
+        scope_catalog_request,
     )
 
+    scope_catalog_request()
     for pattern in MOVIE_PATH_PATTERNS:
         match = pattern.match(request.path)
         if match and not can_current_user_access_movie_id(match.group("id")):
@@ -453,19 +498,26 @@ def _enforce_visibility_for_normal_user():
 
 
 def _require_user_session():
+    # A request carrying a playback ticket must use that ticket's identity.
+    if _is_playback_ticket_request():
+        ok, error = _authenticate_playback_ticket()
+        if error is not None:
+            return error
+        if not ok or (
+            request.endpoint == "history.report_progress" and get_current_user() is None
+        ):
+            return api_error(code=40130, msg="Personal playback ticket required", http_status=401)
+        if not is_admin_request() and not _normal_user_can_access_route():
+            return api_error(code=40310, msg="Permission required for playback operation", http_status=403)
+        return _enforce_visibility_for_normal_user()
     if _is_user_management_public_request():
         _authenticate_api_token() or _load_session_user()
         return None
     if _authenticate_api_token():
         return None
     if _load_session_user():
-        if not is_admin_request() and not _normal_user_can_access_route():
-            return api_error(code=40310, msg="Admin permission required", http_status=403)
-        return _enforce_visibility_for_normal_user()
-    playback_ticket_ok, playback_ticket_error = _authenticate_playback_ticket()
-    if playback_ticket_error:
-        return playback_ticket_error
-    if playback_ticket_ok:
+        if request.endpoint in RESOURCE_MIGRATION_ENDPOINTS and request.method == "POST":
+            return None  # The migration plan authorizes each resource and both locations.
         if not is_admin_request() and not _normal_user_can_access_route():
             return api_error(code=40310, msg="Admin permission required", http_status=403)
         return _enforce_visibility_for_normal_user()
@@ -482,7 +534,7 @@ def require_api_token():
         return None  # The transport authenticates Bearer tokens before dispatch.
     if _request_token().startswith("csmcp_") or str(request.headers.get("X-Cyber-API-Token", "")).strip().startswith("csmcp_"):
         return api_error(code=40180, msg="MCP credentials are only accepted at /api/v1/mcp", http_status=401)
-    if request.endpoint == "mcp.copy_personal_token" and request.method == "POST":
+    if request.endpoint in {"mcp.copy_personal_token", "mcp.personal_token_scopes"} and request.method != "OPTIONS":
         if (
             not is_user_management_enabled()
             or "Authorization" in request.headers
@@ -512,6 +564,12 @@ def require_api_token():
 
     if is_user_management_enabled():
         return _require_user_session()
+    if request.endpoint in RESOURCE_MIGRATION_ENDPOINTS and request.method == "POST":
+        if not _authenticate_api_token():
+            return api_error(code=40100, msg="Administrator API token required", http_status=401)
+        return None
+    if request.method == "POST" and request.path == "/api/v1/user/history" and "ticket" in request.args:
+        return api_error(code=40130, msg="Personal account required", http_status=401)
 
     if not is_api_auth_enabled() or _is_public_request():
         return None

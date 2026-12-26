@@ -2,7 +2,7 @@
 
 当前公网托管试点已经开启强制账号登录：
 
-- 后端基地址：`https://cyberstream.gameuniverse.top:40160`
+- 后端基地址：`https://cyberstream.example`
 - 运行状态：`CYBER_USER_MANAGEMENT_ENABLED=true`
 - 匿名访问影视列表、存储管理、播放流等受保护接口会返回 `401`
 - 登录态由后端写入 `HttpOnly` Cookie，前端不能读取 Cookie，也不要保存密码或自定义 token
@@ -174,6 +174,14 @@ export function updatePassword(currentPassword: string, newPassword: string) {
    - `GET /api/v1/admin/audit-logs`
 
 资源库规则保存后，建议立即请求 `visibility-preview`，用 `visible_library_ids`、`visible_movie_count` 和 `sample_movies` 做管理员页面的结果预览。
+
+## 普通账号授权与播放进度
+
+启用用户管理后，新旧普通账号都需要显式的 `allow` 规则。升级前请按账号核对要共享的媒体库，保存规则后查看可见性预览。没有允许规则时预览返回 `no_libraries`，只配置 `deny` 也不会获得任何访问权。停用的库不授予访问权，跨库重复影片以拒绝规则优先。不要把空列表解释为全部可见。
+
+存储源的 `owner_user_id` 用于离线任务归属。共享播放还要求资源落在已授权库启用的存储源和目录内。手工添加影片不会自动共享其他目录中的副本。普通账号使用默认首页栏目并按权限筛选；没有可见影片时首页返回空栏目和空主推荐。
+
+PC 原生播放器可以用个人播放票据向 `POST /api/v1/user/history` 上报进度。显式传入的 `ticket` 决定写入账号，服务端检查账号状态、会话版本和资源权限。票据失效时由已登录客户端重新申请，禁止记录完整票据。共享管理员票据不能用于个人进度上报。
 
 ## 托管试点回归点
 

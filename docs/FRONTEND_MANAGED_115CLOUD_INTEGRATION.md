@@ -4,7 +4,7 @@
 
 - 文档入口：`GET /api/v1/docs/frontend-managed-115cloud`
 - OpenAPI：`GET /api/v1/openapi.json`
-- 公网基地址示例：`https://cyberstream.ma1.gameuniverse.top`
+- 公网基地址示例：`https://cyberstream.example`
 
 ## 1. 能力发现
 

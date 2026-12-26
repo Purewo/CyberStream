@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import inspect as sqlalchemy_inspect
+from sqlalchemy import create_engine, inspect as sqlalchemy_inspect, text
 
 from tests.path_cleaner_test_utils import PROJECT_ROOT
 
@@ -31,6 +31,23 @@ class _StaleTableInspector:
 
 
 class SqliteSchemaMigrationTests(unittest.TestCase):
+    def test_personal_library_patch_preserves_existing_rows_when_reapplied(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT UNIQUE, slug TEXT UNIQUE)"))
+            conn.execute(text("INSERT INTO libraries VALUES (41, 'Legacy', 'legacy')"))
+
+        ensure_sqlite_schema(engine)
+        ensure_sqlite_schema(engine)
+
+        inspector = sqlalchemy_inspect(engine)
+        self.assertIn("library_shares", inspector.get_table_names())
+        self.assertIn("ix_libraries_owner_user_id", {index["name"] for index in inspector.get_indexes("libraries")})
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT id, name, slug, owner_user_id FROM libraries")).one()
+            self.assertEqual((41, "Legacy", "legacy", None), tuple(row))
+
     def test_table_patches_tolerate_stale_table_snapshot(self):
         app = create_app({
             "TESTING": True,

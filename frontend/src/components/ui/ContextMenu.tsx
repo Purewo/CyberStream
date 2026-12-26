@@ -10,11 +10,24 @@ interface ContextMenuProps {
   movie: Movie | null;
   isFavorite: boolean;
   activeLibraryId?: number | null;
+  canManageCatalog?: boolean;
+  canManageActiveLibrary?: boolean;
   onClose: () => void;
   onAction: (action: string, movie: Movie) => void;
 }
 
-export const ContextMenu: React.FC<ContextMenuProps> = ({ visible, x, y, movie, isFavorite, activeLibraryId, onClose, onAction }) => {
+export const ContextMenu: React.FC<ContextMenuProps> = ({
+  visible,
+  x,
+  y,
+  movie,
+  isFavorite,
+  activeLibraryId,
+  canManageCatalog = true,
+  canManageActiveLibrary = true,
+  onClose,
+  onAction,
+}) => {
   const menuRef = useRef<HTMLDivElement>(null);
 
   // Close menu on click outside or escape
@@ -56,16 +69,20 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ visible, x, y, movie, 
      py = window.innerHeight - 240;
   }
 
-    const menuItems = [
-    { id: 'scrape', icon: <RefreshCw size={15} />, label: '全网检索匹配', color: 'hover:text-purple-400' },
-    { id: 'sync_resources', icon: <FolderSync size={15} />, label: '同步资源', color: 'hover:text-cyan-400' },
-    { id: 'edit', icon: <Edit3 size={15} />, label: '编辑元数据', color: 'hover:text-amber-400' },
+  const menuItems = [
+    ...(canManageCatalog ? [
+      { id: 'scrape', icon: <RefreshCw size={15} />, label: '全网检索匹配', color: 'hover:text-purple-400' },
+      { id: 'sync_resources', icon: <FolderSync size={15} />, label: '同步资源', color: 'hover:text-cyan-400' },
+      { id: 'edit', icon: <Edit3 size={15} />, label: '编辑元数据', color: 'hover:text-amber-400' },
+    ] : []),
     { id: 'add_to_library', icon: <FolderPlus size={15} />, label: '添加到专辑...', color: 'hover:text-teal-400' },
-    ...(activeLibraryId ? [{ id: 'remove_from_library', icon: <FolderMinus size={15} />, label: '从当前专辑移除', color: 'hover:text-red-400' }] : []),
+    ...(activeLibraryId && canManageActiveLibrary ? [{ id: 'remove_from_library', icon: <FolderMinus size={15} />, label: '从当前专辑移除', color: 'hover:text-red-400' }] : []),
     { id: 'share', icon: <Share2 size={15} />, label: '协议分享', color: 'hover:text-blue-400' },
     { id: 'favorite', icon: <Heart size={15} className={isFavorite ? 'fill-red-500 text-red-500' : ''} />, label: isFavorite ? '取消收藏' : '加入收藏', color: isFavorite ? 'hover:text-red-400' : 'hover:text-pink-400' },
     { id: 'watched', icon: <CheckCircle2 size={15} />, label: '标记已看', color: 'hover:text-green-400' },
-    { id: 'delete', icon: <Trash2 size={15} />, label: '覆写销毁', color: 'hover:text-red-500 hover:bg-red-500/10' },
+    ...(canManageCatalog ? [
+      { id: 'delete', icon: <Trash2 size={15} />, label: '覆写销毁', color: 'hover:text-red-500 hover:bg-red-500/10' },
+    ] : []),
   ];
 
   // 海报作为标题区背景，给右键菜单顶部一点层次感。优先 backdrop（横图），

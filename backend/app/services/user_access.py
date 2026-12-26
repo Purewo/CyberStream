@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from flask import request
+
 from backend.app.extensions import db
-from backend.app.models import Library, LibraryMovieMembership, LibrarySource, MediaResource, Movie, User, UserLibraryRule
+from backend.app.models import Library, LibraryMovieMembership, LibraryShare, MediaResource, Movie, User, UserLibraryRule
 from backend.app.security import get_current_user, is_admin_request, is_user_management_enabled
+from backend.app.services.scan_scope import is_personal_cloud_source, relative_path
+from backend.app.storage.source_registry import MANAGED_CLOUD_ROOT_SOURCE_TYPES
 
 
 def _normalize_library_root_path(root_path):
@@ -10,6 +14,51 @@ def _normalize_library_root_path(root_path):
     if not root_path or root_path == '/':
         return '/'
     return root_path.strip('/')
+
+
+def normalize_personal_library_root(root_path):
+    """Accept logical provider paths, relative to the mount's configured root."""
+    if root_path is not None and not isinstance(root_path, str):
+        raise ValueError("Invalid library folder")
+    raw = root_path or '/'
+    if len(raw) > 500:
+        raise ValueError("Invalid library folder")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise ValueError("Invalid library folder")
+    try:
+        return relative_path(raw.strip()) or '/'
+    except PermissionError as error:
+        raise ValueError("Invalid library folder") from error
+
+
+def personal_library_source_allowed(source, owner_user_id):
+    return bool(
+        owner_user_id is not None and source and source.owner_user_id == owner_user_id
+        and source.type in MANAGED_CLOUD_ROOT_SOURCE_TYPES
+        and isinstance(source.config, dict)
+        and str(source.config.get("auth_state") or "").strip().lower() == "ready"
+    )
+
+
+def binding_allowed_for_library(library, binding, *, session=None):
+    source = binding.source
+    if library.owner_user_id is not None:
+        if not personal_library_source_allowed(source, library.owner_user_id):
+            return False
+        try:
+            return normalize_personal_library_root(binding.root_path) == binding.root_path
+        except ValueError:
+            return False
+    return source is not None and not (
+        is_user_management_enabled() and is_personal_cloud_source(source, session=session)
+    )
+
+
+def can_current_user_manage_library(library):
+    if not is_user_management_enabled() or is_admin_request():
+        return True
+    user = get_current_user()
+    return bool(user and library.owner_user_id == user.id)
 
 
 def _build_library_binding_path_filter(binding):
@@ -20,7 +69,7 @@ def _build_library_binding_path_filter(binding):
         MediaResource.source_id == binding.source_id,
         db.or_(
             MediaResource.path == normalized_root,
-            MediaResource.path.like(f'{normalized_root}/%'),
+            db.func.substr(MediaResource.path, 1, len(normalized_root) + 1) == normalized_root + '/',
         ),
     )
 
@@ -49,12 +98,15 @@ def _apply_public_movie_visibility_filter(query):
     )
 
 
-def _library_movie_ids(library_id):
+def _library_movie_ids(library_id, *, resource_grants=None):
     library = db.session.get(Library, library_id)
     if not library or not library.is_enabled:
         return set()
 
-    bindings = library.source_bindings.filter_by(is_enabled=True).all()
+    bindings = [
+        binding for binding in library.source_bindings.filter_by(is_enabled=True)
+        if binding_allowed_for_library(library, binding)
+    ]
     auto_ids = set()
     if bindings:
         filters = [_build_library_binding_path_filter(binding) for binding in bindings]
@@ -73,8 +125,14 @@ def _library_movie_ids(library_id):
 
     membership_rows = LibraryMovieMembership.query.filter_by(library_id=library_id).all()
     include_ids = {row.movie_id for row in membership_rows if row.mode == 'include'}
+    if library.owner_user_id is not None:
+        include_ids.intersection_update(auto_ids)
     exclude_ids = {row.movie_id for row in membership_rows if row.mode == 'exclude'}
-    return (auto_ids | include_ids) - exclude_ids
+    movie_ids = (auto_ids | include_ids) - exclude_ids
+    if resource_grants is not None and bindings and movie_ids:
+        # An explicit membership shares metadata, not copies from unbound sources.
+        resource_grants.append(db.and_(MediaResource.movie_id.in_(movie_ids), db.or_(*filters)))
+    return movie_ids
 
 
 def _public_movie_ids():
@@ -89,22 +147,27 @@ def _rule_sets_for_user(user_id):
     return allow_ids, deny_ids
 
 
-def _visible_movie_ids_for_user(user_id):
+def _visible_movie_ids_for_user(user_id, *, resource_grants=None):
     user = db.session.get(User, user_id)
     if not user or not user.is_enabled:
         return frozenset()
 
     allow_ids, deny_ids = _rule_sets_for_user(user_id)
-    if allow_ids:
-        visible_ids = set()
-        for library_id in allow_ids:
-            visible_ids.update(_library_movie_ids(library_id))
-    else:
+    if user.is_admin() and not allow_ids:
         visible_ids = _public_movie_ids()
+        if resource_grants is not None:
+            resource_grants.append(MediaResource.movie_id.in_(visible_ids))
+    else:
+        visible_ids = set()
+        for library_id in _allowed_library_ids(user_id, allow_ids):
+            visible_ids.update(_library_movie_ids(library_id, resource_grants=resource_grants))
 
     for library_id in deny_ids:
         visible_ids.difference_update(_library_movie_ids(library_id))
 
+    if resource_grants is not None and deny_ids:
+        resource_grants[:] = [db.and_(grant, MediaResource.movie_id.in_(visible_ids))
+                              for grant in resource_grants]
     return frozenset(visible_ids)
 
 
@@ -126,14 +189,24 @@ def visible_library_ids_for_user(user_id):
     if not user or not user.is_enabled:
         return set()
     allow_ids, deny_ids = _rule_sets_for_user(user_id)
-    if allow_ids:
-        library_ids = set(allow_ids)
-    else:
-        library_ids = {
-            row[0]
-            for row in db.session.query(Library.id).filter_by(is_enabled=True).all()
-        }
-    return library_ids - deny_ids
+    if user.is_admin() and not allow_ids:
+        return {row[0] for row in db.session.query(Library.id).filter_by(is_enabled=True)} - deny_ids
+    return _allowed_library_ids(user_id, allow_ids) - deny_ids
+
+
+def _allowed_library_ids(user_id, legacy_allow_ids):
+    shares = (
+        db.session.query(LibraryShare.library_id)
+        .join(Library, Library.id == LibraryShare.library_id)
+        .join(User, User.id == Library.owner_user_id)
+        .filter(LibraryShare.user_id == user_id, User.is_enabled.is_(True))
+    )
+    rows = db.session.query(Library.id).filter(Library.is_enabled.is_(True), db.or_(
+        Library.owner_user_id == user_id,
+        Library.id.in_(shares.statement),
+        Library.id.in_(legacy_allow_ids) & Library.owner_user_id.is_(None),
+    ))
+    return {row[0] for row in rows}
 
 
 def build_user_visibility_preview(user, sample_limit=12):
@@ -141,7 +214,9 @@ def build_user_visibility_preview(user, sample_limit=12):
     allow_ids, deny_ids = rule_sets_for_user(user.id)
     visible_library_ids = visible_library_ids_for_user(user.id)
     visible_movie_ids = visible_movie_ids_for_user(user.id)
-    default_scope = "disabled_user" if not user.is_enabled else ("allow_libraries" if allow_ids else "all_libraries")
+    default_scope = "disabled_user" if not user.is_enabled else (
+        "allow_libraries" if allow_ids else "all_libraries" if user.is_admin() else "no_libraries"
+    )
 
     library_items = []
     libraries = Library.query.order_by(Library.sort_order.asc(), Library.id.asc()).all()
@@ -155,8 +230,8 @@ def build_user_visibility_preview(user, sample_limit=12):
             rule_mode = "implicit"
         library_items.append({
             "id": library.id,
-            "name": library.name,
-            "slug": library.slug,
+            "name": library.display_name,
+            "slug": library.display_slug,
             "is_enabled": bool(library.is_enabled),
             "rule_mode": rule_mode,
             "visible": library.id in visible_library_ids,
@@ -201,12 +276,24 @@ def current_user_id_for_personal_data():
     return user.id if user else None
 
 
+def scope_catalog_request():
+    """Snapshot the effective grants for this request only, after authentication."""
+    user = get_current_user()
+    if not user:
+        return
+    grants = []
+    request.catalog_movie_ids = _visible_movie_ids_for_user(user.id, resource_grants=grants)
+    request.catalog_resource_filter = db.or_(db.false(), *grants)
+
+
 def current_visible_movie_ids():
     if not is_user_management_enabled() or is_admin_request():
         return None
     user = get_current_user()
     if not user:
         return frozenset()
+    if hasattr(request, "catalog_movie_ids"):
+        return request.catalog_movie_ids
     return _visible_movie_ids_for_user(user.id)
 
 

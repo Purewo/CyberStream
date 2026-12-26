@@ -77,6 +77,7 @@ pub fn run() {
             ping,
             splash::splash_done,
             native_player::open_pc_player,
+            native_player::supply_player_season,
             external_player::launch_external_player,
             proxy::get_proxy_config,
             proxy::set_proxy_config,

@@ -8,7 +8,9 @@ from backend.app.extensions import db
 from backend.app.models import History, LibraryMovieMembership, LibrarySource, Movie, MediaResource
 from backend.app.services.mcp_scopes import HISTORY_SYNC, request_allows_scope
 from backend.app.services.resource_visibility import personal_resource_filter
-from backend.app.services.user_access import apply_current_user_movie_visibility_filter
+from backend.app.services.user_access import (
+    _build_library_binding_path_filter, apply_current_user_movie_visibility_filter, binding_allowed_for_library,
+)
 from backend.app.services.user_access import current_user_id_for_personal_data
 from backend.app.utils.genres import get_genre_query_terms, normalize_genres
 
@@ -16,27 +18,6 @@ RECOMMENDATION_STRATEGIES = {'default', 'latest', 'top_rated', 'surprise', 'cont
 MAX_RECOMMENDATION_LIMIT = 50
 MAX_RECOMMENDATION_CANDIDATES = 240
 ANIMATION_GENRE = "动画"
-
-
-def _normalize_library_root_path(root_path):
-    root_path = (root_path or '/').strip()
-    if not root_path or root_path == '/':
-        return '/'
-    return root_path.strip('/')
-
-
-def _build_library_binding_path_filter(binding):
-    normalized_root = _normalize_library_root_path(binding.root_path)
-    if normalized_root == '/':
-        return MediaResource.source_id == binding.source_id
-
-    return db.and_(
-        MediaResource.source_id == binding.source_id,
-        db.or_(
-            MediaResource.path == normalized_root,
-            MediaResource.path.like(f'{normalized_root}/%'),
-        )
-    )
 
 
 def get_enabled_library_bindings(library):
@@ -48,6 +29,8 @@ def get_enabled_library_bindings(library):
 
 def build_library_movie_id_context(library):
     bindings = get_enabled_library_bindings(library)
+    if library.owner_user_id is not None:
+        bindings = [binding for binding in bindings if binding_allowed_for_library(library, binding)]
     auto_ids = set()
     if bindings:
         filters = [_build_library_binding_path_filter(binding) for binding in bindings]
@@ -62,6 +45,8 @@ def build_library_movie_id_context(library):
 
     membership_rows = LibraryMovieMembership.query.filter_by(library_id=library.id).all()
     include_ids = {row.movie_id for row in membership_rows if row.mode == 'include'}
+    if library.owner_user_id is not None:
+        include_ids.intersection_update(auto_ids)
     exclude_ids = {row.movie_id for row in membership_rows if row.mode == 'exclude'}
     final_ids = (auto_ids | include_ids) - exclude_ids
 
@@ -174,14 +159,14 @@ def _build_metadata_source_group_filters():
     source_group_map = Movie.get_metadata_source_group_map()
 
     for group, source_codes in source_group_map.items():
-        count = Movie.query.filter(Movie.scraper_source.in_(source_codes)).count()
+        count = apply_current_user_movie_visibility_filter(Movie.query).filter(Movie.scraper_source.in_(source_codes)).count()
         items.append({
             "name": group,
             "slug": group,
             "count": count,
         })
 
-    unknown_count = Movie.query.filter(
+    unknown_count = apply_current_user_movie_visibility_filter(Movie.query).filter(
         db.or_(Movie.scraper_source.is_(None), Movie.scraper_source == "")
     ).count()
     items.append({
@@ -197,14 +182,14 @@ def _build_metadata_review_priority_filters():
     review_priority_map = Movie.get_metadata_review_priority_map()
 
     for priority, source_codes in review_priority_map.items():
-        count = Movie.query.filter(Movie.scraper_source.in_(source_codes)).count()
+        count = apply_current_user_movie_visibility_filter(Movie.query).filter(Movie.scraper_source.in_(source_codes)).count()
         items.append({
             "name": priority,
             "slug": priority,
             "count": count,
         })
 
-    unknown_count = Movie.query.filter(
+    unknown_count = apply_current_user_movie_visibility_filter(Movie.query).filter(
         db.or_(Movie.scraper_source.is_(None), Movie.scraper_source == "")
     ).count()
     items.append({
@@ -217,7 +202,7 @@ def _build_metadata_review_priority_filters():
 
 def _build_metadata_issue_code_filters():
     counter = Counter()
-    for movie in Movie.query.all():
+    for movie in apply_current_user_movie_visibility_filter(Movie.query).all():
         for issue in movie.get_metadata_issues():
             counter[issue["code"]] += 1
 

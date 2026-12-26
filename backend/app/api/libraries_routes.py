@@ -3,11 +3,11 @@ import threading
 from collections import Counter
 
 from flask import Blueprint, current_app, request
+from sqlalchemy.exc import IntegrityError
 
-from backend.app.api.helpers import build_pagination_meta, get_history_map, get_json_object_payload
+from backend.app.api.helpers import movie_card_inputs, build_pagination_meta, get_history_map, get_json_object_payload
 from backend.app.api.library_helpers import (
     apply_movie_filters,
-    apply_public_movie_visibility_filter,
     attach_recommendation_payload,
     build_library_movie_id_context,
     get_recommendation_items_from_query,
@@ -15,7 +15,10 @@ from backend.app.api.library_helpers import (
     resolve_movie_sort_column,
 )
 from backend.app.extensions import db
-from backend.app.models import Library, LibraryMovieMembership, LibrarySource, MediaResource, Movie, StorageSource, UserFavorite
+from backend.app.models import (
+    Library, LibraryMovieMembership, LibraryShare, LibrarySource,
+    Movie, StorageSource, User, UserFavorite, UserLibraryRule, generate_uuid,
+)
 from backend.app.providers.base import StorageProviderError
 from backend.app.providers.factory import provider_factory
 from backend.app.services.favorites import (
@@ -27,13 +30,20 @@ from backend.app.services.favorites import (
 )
 from backend.app.services.metadata_policy import ScraperPolicyError, normalize_scraper_policy_payload
 from backend.app.services.scanner import scanner_engine
+from backend.app.services.scan_scope import LibraryScan, ScanActor, is_personal_cloud_source
 from backend.app.services.user_access import (
+    binding_allowed_for_library,
     apply_current_user_movie_visibility_filter,
+    can_current_user_access_library_id,
+    can_current_user_manage_library,
     clear_user_access_cache,
+    normalize_personal_library_root,
+    personal_library_source_allowed,
     visible_library_ids_for_current_user,
 )
 from backend.app.services.vault import VaultAccessError, require_vault_unlocked
-from backend.app.security import is_admin_request
+from backend.app.services.users import UserValidationError, normalize_username
+from backend.app.security import get_current_user, is_admin_request, is_user_management_enabled
 from backend.app.storage.source_registry import get_source_capabilities
 from backend.app.utils.genres import normalize_genres
 from backend.app.utils.response import api_error, api_response
@@ -83,20 +93,6 @@ def _normalize_request_text(value, *, field_name, default=None, strip=True):
     if not isinstance(value, str):
         raise ValueError(f"Invalid field type: {field_name} should be string")
     return value.strip() if strip else value
-
-
-def _build_binding_path_filter(binding):
-    normalized_root = _normalize_root_path(binding.root_path)
-    if normalized_root == '/':
-        return MediaResource.source_id == binding.source_id
-
-    return db.and_(
-        MediaResource.source_id == binding.source_id,
-        db.or_(
-            MediaResource.path == normalized_root,
-            MediaResource.path.like(f'{normalized_root}/%'),
-        )
-    )
 
 
 def _normalize_request_bool(value, *, default=False, field_name="refresh"):
@@ -177,31 +173,25 @@ def _refresh_library_binding_source(library_id, binding):
     return []
 
 
-def _scan_library_background_task(app, library_id, refresh=True):
+def _scan_library_background_task(app, scope, refresh=True):
+    library_id = scope.library_id
     with app.app_context():
         session_started = False
         try:
+            for binding_id, source_id, *_ in scope.bindings:
+                scope.check(binding_id, source_id)
             library = db.session.get(Library, library_id)
-            if not library:
-                logger.warning('Library scan skipped library_id=%s reason=not_found', library_id)
-                return
-
-            bindings = _get_enabled_library_bindings(library)
-            if not bindings:
-                logger.info('Library scan skipped library_id=%s reason=no_bindings', library_id)
-                return
-
-            scanner_engine._begin_scan_session(current_source=f'library:{library.name}')
+            scanner_engine._begin_scan_session(current_source=f'library:{library.display_name}')
             session_started = True
             app_instance = current_app._get_current_object()
             refresh_errors = []
-            for binding in bindings:
-                if not binding.source or not binding.is_enabled:
-                    continue
+            for binding_id, source_id, *_ in scope.bindings:
+                binding, source = scope.check(binding_id, source_id)
                 if refresh:
                     refresh_errors.extend(_refresh_library_binding_source(library_id, binding))
+                    binding, source = scope.check(binding_id, source_id)
                 scanner_engine.scan_source(
-                    binding.source,
+                    source,
                     app_instance=app_instance,
                     root_path=binding.root_path,
                     content_type=binding.content_type,
@@ -222,30 +212,45 @@ def _scan_library_background_task(app, library_id, refresh=True):
 
 
 def _get_library_or_404(id):
-    library = db.session.get(Library, id)
+    library = db.session.get(Library, id) if id <= 2**63 - 1 else None
     if not library:
+        if is_user_management_enabled() and not is_admin_request():
+            return None, api_error(code=40322, msg='Library is not visible for current user', http_status=403)
         return None, api_error(code=40410, msg='Library not found', http_status=404)
     return library, None
 
 
+def _get_managed_library(id):
+    library, error = _get_library_or_404(id)
+    if error:
+        return None, error
+    if not can_current_user_manage_library(library):
+        return None, api_error(code=40322, msg='Library ownership required', http_status=403)
+    return library, None
+
+
+def _library_identifier_columns(owner_id):
+    if owner_id is None:
+        return Library.name, Library.slug
+    return Library.personal_name, Library.personal_slug
+
+
+def _library_identifier_query(owner_id):
+    return Library.query.filter_by(owner_user_id=owner_id)
+
+
+def _binding_payload(library, binding):
+    if library.owner_user_id is None or is_admin_request():
+        return binding.to_dict()
+    data = binding.to_dict(include_source=False)
+    if personal_library_source_allowed(binding.source, library.owner_user_id):
+        source = binding.source
+        data["source"] = {"id": source.id, "name": source.name, "type": source.type}
+    return data
+
+
 def _get_enabled_library_bindings(library):
     return library.source_bindings.filter_by(is_enabled=True).order_by(LibrarySource.scan_order.asc(), LibrarySource.id.asc()).all()
-
-
-def _get_library_auto_movie_ids(library):
-    bindings = _get_enabled_library_bindings(library)
-    if not bindings:
-        return set(), bindings
-
-    filters = [_build_binding_path_filter(binding) for binding in bindings]
-    query = (
-        db.session.query(MediaResource.movie_id)
-        .join(Movie, Movie.id == MediaResource.movie_id)
-        .filter(db.or_(*filters))
-        .filter(MediaResource.movie_id.isnot(None))
-    )
-    rows = apply_public_movie_visibility_filter(query).distinct().all()
-    return {row[0] for row in rows if row[0]}, bindings
 
 
 def _build_library_movie_context(library):
@@ -277,8 +282,8 @@ def _get_library_movies(library, order_by=None, limit=None):
     return query.all(), context
 
 
-def _serialize_library_movie(movie, membership_map, user_history=None, detail=False):
-    data = movie.to_detail_dict(user_history=user_history) if detail else movie.to_simple_dict(user_history=user_history)
+def _serialize_library_movie(movie, membership_map, user_history=None, detail=False, card=None):
+    data = movie.to_detail_dict(user_history=user_history) if detail else movie.to_simple_dict(user_history=user_history, **(card or {}))
     data["library_membership"] = membership_map.get(movie.id, "auto")
     return data
 
@@ -336,8 +341,13 @@ def _normalize_membership_movie_ids(raw_movie_ids):
 def list_libraries():
     query = Library.query
     visible_ids = visible_library_ids_for_current_user()
-    if visible_ids is not None:
-        query = query.filter(Library.id.in_(list(visible_ids))) if visible_ids else query.filter(db.false())
+    if visible_ids is not None and get_current_user():
+        query = query.filter(db.or_(
+            Library.id.in_(visible_ids),
+            Library.owner_user_id == get_current_user().id,
+        ))
+    elif visible_ids is not None:
+        query = query.filter(db.false())
     libraries = query.order_by(Library.sort_order.asc(), Library.id.asc()).all()
     return api_response(data=[library.to_dict() for library in libraries])
 
@@ -368,7 +378,12 @@ def create_library():
     if not name or not slug:
         return api_error(code=40001, msg='Missing required fields: name, slug')
 
-    if Library.query.filter((Library.name == name) | (Library.slug == slug)).first():
+    user = get_current_user()
+    owner_id = user.id if is_user_management_enabled() and user and not is_admin_request() else None
+    if len(name) > 100 or len(slug) > 100:
+        return api_error(code=40018, msg='Library name and slug must be at most 100 characters')
+    name_col, slug_col = _library_identifier_columns(owner_id)
+    if _library_identifier_query(owner_id).filter((name_col == name) | (slug_col == slug)).first():
         return api_error(code=40003, msg='Library name or slug already exists')
 
     try:
@@ -381,16 +396,24 @@ def create_library():
     if settings is not None and not isinstance(settings, dict):
         return api_error(code=40009, msg='Invalid field type: settings should be object')
 
+    internal_key = generate_uuid() if owner_id is not None else None
     library = Library(
-        name=name,
-        slug=slug,
+        name=internal_key or name,
+        slug=internal_key or slug,
+        owner_user_id=owner_id,
+        personal_name=name if owner_id is not None else None,
+        personal_slug=slug if owner_id is not None else None,
         description=description,
         is_enabled=is_enabled,
         sort_order=sort_order,
         settings=settings or {},
     )
     db.session.add(library)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return api_error(code=40003, msg='Library name or slug already exists')
     clear_user_access_cache()
     return api_response(data=library.to_dict(), msg='Library created', http_status=201)
 
@@ -400,7 +423,15 @@ def get_library(id):
     library, error_response = _get_library_or_404(id)
     if error_response:
         return error_response
-    return api_response(data=library.to_dict(include_sources=is_admin_request()))
+    if not can_current_user_manage_library(library) and not can_current_user_access_library_id(id):
+        return api_error(code=40322, msg='Library is not visible for current user', http_status=403)
+    data = library.to_dict(include_sources=is_admin_request())
+    if not is_admin_request() and can_current_user_manage_library(library):
+        data['sources'] = [
+            _binding_payload(library, binding)
+            for binding in library.source_bindings.order_by(LibrarySource.scan_order, LibrarySource.id)
+        ]
+    return api_response(data=data)
 
 
 @libraries_bp.route('/libraries/favorites', methods=['GET'])
@@ -414,7 +445,7 @@ def get_favorites_library():
 
 @libraries_bp.route('/libraries/<int:id>', methods=['PATCH'])
 def update_library(id):
-    library, error_response = _get_library_or_404(id)
+    library, error_response = _get_managed_library(id)
     if error_response:
         return error_response
 
@@ -428,23 +459,25 @@ def update_library(id):
         return api_error(code=40004, msg=f"Unsupported fields: {', '.join(unknown)}")
 
     try:
+        name_col, slug_col = _library_identifier_columns(library.owner_user_id)
+        others = _library_identifier_query(library.owner_user_id).filter(Library.id != id)
         if 'name' in payload:
             name = _normalize_request_text(payload.get('name'), field_name='name', default='')
-            if not name:
-                return api_error(code=40005, msg='Invalid field value: name cannot be empty')
-            existing = Library.query.filter(Library.name == name, Library.id != id).first()
+            if not name or len(name) > 100:
+                return api_error(code=40005, msg='Invalid library name')
+            existing = others.filter(name_col == name).first()
             if existing:
                 return api_error(code=40006, msg='Library name already exists')
-            library.name = name
+            setattr(library, name_col.key, name)
 
         if 'slug' in payload:
             slug = _normalize_request_text(payload.get('slug'), field_name='slug', default='')
-            if not slug:
-                return api_error(code=40007, msg='Invalid field value: slug cannot be empty')
-            existing = Library.query.filter(Library.slug == slug, Library.id != id).first()
+            if not slug or len(slug) > 100:
+                return api_error(code=40007, msg='Invalid library slug')
+            existing = others.filter(slug_col == slug).first()
             if existing:
                 return api_error(code=40008, msg='Library slug already exists')
-            library.slug = slug
+            setattr(library, slug_col.key, slug)
 
         if 'description' in payload:
             library.description = _normalize_request_text(
@@ -469,6 +502,9 @@ def update_library(id):
     except ValueError as e:
         db.session.rollback()
         return api_error(code=40018, msg=str(e))
+    except IntegrityError:
+        db.session.rollback()
+        return api_error(code=40003, msg='Library name or slug already exists')
     except Exception as e:
         db.session.rollback()
         logger.exception('Update library failed id=%s error=%s', id, e)
@@ -477,11 +513,12 @@ def update_library(id):
 
 @libraries_bp.route('/libraries/<int:id>', methods=['DELETE'])
 def delete_library(id):
-    library, error_response = _get_library_or_404(id)
+    library, error_response = _get_managed_library(id)
     if error_response:
         return error_response
 
     try:
+        UserLibraryRule.query.filter_by(library_id=id).delete()
         db.session.delete(library)
         db.session.commit()
         clear_user_access_cache()
@@ -492,19 +529,96 @@ def delete_library(id):
         return api_error(code=50010, msg='Delete failed', http_status=500)
 
 
+def _get_shareable_library(id):
+    library, error = _get_managed_library(id)
+    if error:
+        return None, error
+    user = get_current_user()
+    if not user or library.owner_user_id != user.id:
+        return None, api_error(code=40322, msg='Personal library ownership required', http_status=403)
+    return library, None
+
+
+def _share_payload(share):
+    return {
+        'id': share.id,
+        'library_id': share.library_id,
+        'user_id': share.user_id,
+        'username': share.user.username,
+        'display_name': share.user.display_name,
+        'permission': 'read',
+        'created_at': share.created_at.isoformat(),
+    }
+
+
+@libraries_bp.route('/libraries/<int:id>/shares', methods=['GET'])
+def list_library_shares(id):
+    _, error = _get_shareable_library(id)
+    if error:
+        return error
+    rows = LibraryShare.query.join(User).filter(LibraryShare.library_id == id).order_by(LibraryShare.id)
+    return api_response(data={'items': [_share_payload(share) for share in rows]})
+
+
+@libraries_bp.route('/libraries/<int:id>/shares', methods=['POST'])
+def share_library(id):
+    library, error = _get_shareable_library(id)
+    if error:
+        return error
+    payload = _get_json_payload()
+    if set(payload) == {'username'} and isinstance(payload['username'], str):
+        try:
+            username = normalize_username(payload['username'])
+        except UserValidationError as exc:
+            return api_error(code=exc.code, msg=exc.message)
+        target = User.query.filter_by(username=username, is_enabled=True).first()
+    elif set(payload) == {'user_id'} and type(payload['user_id']) is int and 0 < payload['user_id'] <= 2**63 - 1:
+        target = User.query.filter_by(id=payload['user_id'], is_enabled=True).first()
+    else:
+        return api_error(code=40018, msg='Provide exactly one username or user ID')
+    if not target or target.id == library.owner_user_id or target.is_admin():
+        return api_error(code=40490, msg='Eligible account not found', http_status=404)
+
+    lookup = LibraryShare.query.filter_by(library_id=id, user_id=target.id)
+    share = lookup.first()
+    if share:
+        return api_response(data=_share_payload(share))
+    share = LibraryShare(library_id=id, user=target)
+    db.session.add(share)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        share = lookup.first()
+        if share:
+            return api_response(data=_share_payload(share))
+        raise
+    return api_response(data=_share_payload(share), http_status=201)
+
+
+@libraries_bp.route('/libraries/<int:id>/shares/<int:user_id>', methods=['DELETE'])
+def revoke_library_share(id, user_id):
+    _, error = _get_shareable_library(id)
+    if error:
+        return error
+    LibraryShare.query.filter_by(library_id=id, user_id=user_id).delete()
+    db.session.commit()
+    return api_response(msg='Library share revoked')
+
+
 @libraries_bp.route('/libraries/<int:id>/sources', methods=['GET'])
 def list_library_sources(id):
-    library, error_response = _get_library_or_404(id)
+    library, error_response = _get_managed_library(id)
     if error_response:
         return error_response
 
     bindings = library.source_bindings.order_by(LibrarySource.scan_order.asc(), LibrarySource.id.asc()).all()
-    return api_response(data=[binding.to_dict() for binding in bindings])
+    return api_response(data=[_binding_payload(library, binding) for binding in bindings])
 
 
 @libraries_bp.route('/libraries/<int:id>/sources', methods=['POST'])
 def bind_library_source(id):
-    library, error_response = _get_library_or_404(id)
+    library, error_response = _get_managed_library(id)
     if error_response:
         return error_response
 
@@ -516,15 +630,21 @@ def bind_library_source(id):
         source_id = _normalize_request_int(payload.get('source_id'), default=None, field_name='source_id')
     except ValueError as e:
         return api_error(code=40018, msg=str(e))
-    if source_id is None:
+    if source_id is None or not 0 < source_id <= 2**63 - 1:
         return api_error(code=40001, msg='Missing required field: source_id')
 
     source = db.session.get(StorageSource, source_id)
+    if library.owner_user_id is not None and not personal_library_source_allowed(source, library.owner_user_id):
+        return api_error(code=40323, msg='An authorized cloud source owned by the library owner is required', http_status=403)
     if not source:
         return api_error(code=40402, msg='Source not found', http_status=404)
 
+    if library.owner_user_id is None and is_user_management_enabled() and is_personal_cloud_source(source):
+        return api_error(code=40323, msg="Personal cloud sources require a personal library", http_status=403)
+
     try:
-        root_path = _normalize_root_path(payload.get('root_path'))
+        normalize_path = normalize_personal_library_root if library.owner_user_id is not None else _normalize_root_path
+        root_path = normalize_path(payload.get('root_path'))
         content_type = _normalize_request_text(payload.get('content_type'), field_name='content_type', default=None)
         scrape_enabled = _normalize_request_bool(payload.get('scrape_enabled'), default=True, field_name='scrape_enabled')
         scan_order = _normalize_request_int(payload.get('scan_order'), default=0, field_name='scan_order')
@@ -553,16 +673,25 @@ def bind_library_source(id):
         is_enabled=is_enabled,
     )
     db.session.add(binding)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return api_error(code=40011, msg='Library source binding already exists')
     clear_user_access_cache()
-    return api_response(data=binding.to_dict(), msg='Library source bound', http_status=201)
+    return api_response(data=_binding_payload(library, binding), msg='Library source bound', http_status=201)
 
 
 @libraries_bp.route('/libraries/<int:id>/sources/<int:binding_id>', methods=['PATCH'])
 def update_library_source(id, binding_id):
+    library, error_response = _get_managed_library(id)
+    if error_response:
+        return error_response
     binding = LibrarySource.query.filter_by(id=binding_id, library_id=id).first()
     if not binding:
         return api_error(code=40411, msg='Library source binding not found', http_status=404)
+    if library.owner_user_id is not None and not personal_library_source_allowed(binding.source, library.owner_user_id):
+        return api_error(code=40323, msg='Cloud source is unavailable for this library', http_status=403)
 
     payload = _get_json_payload()
     if not payload:
@@ -575,7 +704,8 @@ def update_library_source(id, binding_id):
 
     try:
         if 'root_path' in payload:
-            binding.root_path = _normalize_root_path(payload.get('root_path'))
+            normalize_path = normalize_personal_library_root if library.owner_user_id is not None else _normalize_root_path
+            binding.root_path = normalize_path(payload.get('root_path'))
         if 'content_type' in payload:
             binding.content_type = _normalize_request_text(payload.get('content_type'), field_name='content_type', default=None)
         if 'scrape_enabled' in payload:
@@ -592,7 +722,7 @@ def update_library_source(id, binding_id):
 
         db.session.commit()
         clear_user_access_cache()
-        return api_response(data=binding.to_dict(), msg='Library source updated')
+        return api_response(data=_binding_payload(library, binding), msg='Library source updated')
     except ValueError as e:
         db.session.rollback()
         return api_error(code=40018, msg=str(e))
@@ -607,6 +737,9 @@ def update_library_source(id, binding_id):
 
 @libraries_bp.route('/libraries/<int:id>/sources/<int:binding_id>', methods=['DELETE'])
 def delete_library_source(id, binding_id):
+    _, error_response = _get_managed_library(id)
+    if error_response:
+        return error_response
     binding = LibrarySource.query.filter_by(id=binding_id, library_id=id).first()
     if not binding:
         return api_error(code=40411, msg='Library source binding not found', http_status=404)
@@ -745,9 +878,10 @@ def list_library_movies(id):
     movies = pagination.items
     membership_map = context["membership_map"]
     history_map = get_history_map([movie.id for movie in movies])
+    cards = movie_card_inputs(movies)
     return api_response(data={
         "items": [
-            _serialize_library_movie(movie, membership_map, user_history=history_map.get(movie.id))
+            _serialize_library_movie(movie, membership_map, user_history=history_map.get(movie.id), card=cards[movie.id])
             for movie in movies
         ],
         "total": pagination.total,
@@ -776,9 +910,10 @@ def list_favorite_library_movies():
     pagination = query.paginate(page=page, per_page=page_size, error_out=False)
     movies = pagination.items
     history_map = get_history_map([movie.id for movie in movies])
+    cards = movie_card_inputs(movies)
     return api_response(data={
         "items": [
-            _serialize_library_movie(movie, membership_map, user_history=history_map.get(movie.id))
+            _serialize_library_movie(movie, membership_map, user_history=history_map.get(movie.id), card=cards[movie.id])
             for movie in movies
         ],
         "total": pagination.total,
@@ -964,18 +1099,29 @@ def trigger_library_scan(id):
     except ValueError as exc:
         return api_error(code=40090, msg=str(exc))
 
-    library, error_response = _get_library_or_404(id)
+    library, error_response = _get_managed_library(id)
     if error_response:
         return error_response
 
     bindings = _get_enabled_library_bindings(library)
     if not bindings:
         return api_error(code=40012, msg='Library has no enabled source bindings')
+    if library.owner_user_id is not None:
+        if not library.is_enabled or not all(binding_allowed_for_library(library, binding) for binding in bindings):
+            return api_error(code=40323, msg='Library scan requires enabled, owned cloud bindings', http_status=403)
+    try:
+        scope = LibraryScan.capture(ScanActor.current(), library, bindings)
+    except PermissionError:
+        return api_error(code=40323, msg='Library scan denied', http_status=403)
 
-    if not scanner_engine.try_start_scan():
+    if not scanner_engine.try_start_scan(scope):
         return api_error(code=42900, msg='Scanner is already running', http_status=429)
 
     app = current_app._get_current_object()
-    thread = threading.Thread(target=_scan_library_background_task, args=(app, id, refresh))
-    thread.start()
+    thread = threading.Thread(target=_scan_library_background_task, args=(app, scope, refresh))
+    try:
+        thread.start()
+    except Exception:
+        scanner_engine.finish_scan()
+        raise
     return api_response(msg='Library scan task accepted', http_status=202)

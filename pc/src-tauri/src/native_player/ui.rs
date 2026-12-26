@@ -553,11 +553,11 @@ fn draw_ui(
                     ui.add_space(6.0);
                     draw_subtitle_menu(ui, state, actions, cyan);
                     draw_source_menu(ui, state, actions, cyan);
-                    // 清晰度菜单：仅云转码资源（夸克/UC，current_resource.qualities
-                    // 非空）才画。普通资源不显示，UI 与之前完全一致。
+                    // 清晰度菜单：仅云转码资源才画，档位在打开菜单时获取。
+                    // 普通资源不显示。
                     if state
                         .current_resource()
-                        .map(|r| !r.qualities.is_empty())
+                        .map(|r| r.cloud_transcode)
                         .unwrap_or(false)
                     {
                         ui.add_space(6.0);
@@ -2950,7 +2950,8 @@ fn draw_speed_menu(
     });
 }
 
-/// 清晰度菜单 —— 仅云转码资源（夸克/UC）画。仿 draw_speed_menu：触发按钮显示
+/// 清晰度菜单 —— 仅云转码资源画。第一次打开时派发 LoadQualities 获取当前资源的
+/// 档位，失败可在菜单内重试。仿 draw_speed_menu：触发按钮显示
 /// 当前档位 label，下拉列出当前 resource 的所有 qualities 档位，点中派发
 /// SwitchQuality(url)（主循环保留进度切档）。当前档靠 state.current_quality_url
 /// 反查匹配；缺失时退到 default 档 / 首档。
@@ -2963,11 +2964,11 @@ fn draw_resolution_menu(
     use egui::menu;
     // 先把档位 + 原文件 URL 从 state 里 clone 出来，释放对 state 的借用，闭包里
     // 才能 push action（与 draw_subtitle_menu 1585 行的 collect 模式一致）。
-    let (qualities, original_url): (Vec<crate::native_player::meta::QualityMeta>, String) =
-        match state.current_resource() {
-            Some(r) if !r.qualities.is_empty() => (r.qualities.clone(), r.url.clone()),
-            _ => return,
-        };
+    let (resource_id, qualities, original_url) = match state.current_resource() {
+        Some(r) if r.cloud_transcode => (r.id.clone(), r.qualities.clone(), r.url.clone()),
+        _ => return,
+    };
+    let load = state.quality_loads.get(&resource_id);
     let cur_url = state.current_quality_url.clone();
     let quality_label = |q: &crate::native_player::meta::QualityMeta| -> String {
         q.label
@@ -3001,6 +3002,22 @@ fn draw_resolution_menu(
                     actions.push(Action::SwitchQuality { url: original_url.clone() });
                 }
                 ui.close();
+            }
+            if qualities.is_empty() {
+                match load {
+                    // 菜单第一次打开：此时才请求。主循环按资源去重，重复派发无副作用。
+                    None => actions.push(Action::LoadQualities { resource_id: resource_id.clone() }),
+                    Some(load) => {
+                        if let Some(message) = load.failure() {
+                            if menu_row(ui, &format!("{message}，点击重试"), false, cyan).clicked() {
+                                actions.push(Action::LoadQualities { resource_id: resource_id.clone() });
+                            }
+                        }
+                    }
+                }
+                if load.map_or(true, |l| l.is_loading()) {
+                    ui.label(egui::RichText::new("正在获取清晰度…").color(Color32::from_gray(140)).size(12.0));
+                }
             }
             for (i, q) in qualities.iter().enumerate() {
                 let active = !on_original && active_q_idx == Some(i);
@@ -3651,6 +3668,24 @@ fn draw_resource_groups(
                 .collect::<std::collections::HashSet<_>>()
         })
     });
+    let pending_season = season_filter.filter(|s| movie.seasons.iter().any(|sg| sg.season == *s && !sg.loaded));
+    if let Some(season) = pending_season {
+        match state.season_loads.get(&season).map(|l| l.failure()) {
+            Some(Some(message)) => {
+                if ui.button(format!("{message}，点击重试")).clicked() {
+                    actions.push(Action::SetSeason(season));
+                }
+            }
+            loading => {
+                // 当前季未加载且没有在途请求（例如启动数据没带上）时补发一次。
+                if loading.is_none() {
+                    actions.push(Action::SetSeason(season));
+                }
+                ui.label(egui::RichText::new("正在加载本季…").color(Color32::from_gray(140)).size(12.0));
+            }
+        }
+        return;
+    }
     let filtered: Vec<&crate::native_player::meta::ResourceMeta> = match &allowed_ids {
         Some(set) => movie
             .resources
@@ -4512,6 +4547,71 @@ mod tests {
             frame.shapes.iter().for_each(|s| collect(&s.shape, &mut out));
         }
         out
+    }
+
+    /// 第 1 季已加载且 a1 支持云转码，第 2 季只有索引。
+    fn on_demand() -> PlayerState {
+        let mut cloud = source("a1", Some("1"));
+        cloud["cloudTranscode"] = true.into();
+        state(
+            serde_json::json!([cloud, source("a2", Some("2"))]),
+            serde_json::json!([
+                { "season": 1, "resourceIds": ["a1", "a2"], "loaded": true },
+                { "season": 2, "resourceIds": ["s1", "s2"], "loaded": false },
+            ]),
+            "a1",
+        )
+    }
+
+    fn season_data() -> crate::native_player::meta::SeasonResources {
+        serde_json::from_value(serde_json::json!({
+            "resourceIds": ["s1", "s2"], "resources": [source("s1", Some("1")), source("s2", Some("2"))],
+        })).unwrap()
+    }
+
+    #[test]
+    fn season_loads_once_can_retry_and_then_navigates() {
+        let mut state = on_demand();
+        assert!(!state.begin_season_load(1), "loaded season needs no request");
+        assert!(state.begin_season_load(2));
+        assert!(!state.begin_season_load(2), "duplicate clicks share the pending request");
+        state.active_season = Some(2);
+        assert!(texts(&state, true).iter().any(|t| t.contains("正在加载本季")));
+        state.finish_season_load(2, None);
+        assert!(texts(&state, true).iter().any(|t| t.contains("加载失败，点击重试")));
+        assert!(state.begin_season_load(2), "failure can be retried");
+        state.finish_season_load(2, Some(season_data()));
+        assert!(!state.begin_season_load(2));
+        assert_eq!(state.current_resource_id.as_deref(), Some("a1"), "loading never changes playback");
+        state.current_resource_id = Some("s1".into());
+        assert_eq!(ids(derive_prev_next(&state)), (None, Some("s2".into())));
+        assert_eq!(switch_start_position(&state, "s2"), 0.0);
+    }
+
+    #[test]
+    fn qualities_attach_to_their_resource_and_failures_can_retry() {
+        use crate::native_player::{meta::QualityMeta, qualities::QualitiesReady};
+        let mut state = on_demand();
+        assert!(texts(&state, false).iter().any(|t| t.contains("原画")), "menu is offered before loading");
+        assert!(!state.begin_quality_load("a2"), "unsupported resources are never requested");
+        assert!(state.begin_quality_load("a1"));
+        assert!(!state.begin_quality_load("a1"));
+        state.finish_quality_load(QualitiesReady { resource_id: "a1".into(), result: Err("获取失败".into()) });
+        assert!(state.begin_quality_load("a1"));
+        // 请求期间切到别的资源，结果仍落回 a1。
+        state.current_resource_id = Some("a2".into());
+        let quality = QualityMeta { resolution: "high".into(), label: Some("HD".into()), url: "u".into() };
+        state.finish_quality_load(QualitiesReady { resource_id: "a1".into(), result: Ok(vec![quality]) });
+        assert!(state.current_resource().unwrap().qualities.is_empty());
+        assert!(!texts(&state, false).iter().any(|t| t.contains("原画")));
+        state.current_resource_id = Some("a1".into());
+        assert_eq!(state.current_resource().unwrap().qualities.len(), 1);
+        assert!(!state.begin_quality_load("a1"), "fetched once per window");
+    }
+
+    #[test]
+    fn seasons_without_a_loaded_flag_are_treated_as_loaded() {
+        assert!(!series("a1").begin_season_load(2));
     }
 
     fn ids(target: (Option<(String, String)>, Option<(String, String)>)) -> (Option<String>, Option<String>) {

@@ -17,7 +17,7 @@ from backend.app.models import User
 from backend.app.security import MCP_INTERNAL_PRINCIPAL, is_user_management_enabled, mcp_internal_auth
 from backend.app.services.mcp_scopes import (
     ADMIN_SCOPES, CATALOG_READ, HISTORY_SYNC, LIBRARY_MANAGE, PRIVATE_FAVORITES, RESOURCE_CLEANUP,
-    SUBTITLE_ACCESS, USER_MANAGE, resource_delete_scope,
+    RESOURCE_PATH_MIGRATE, SUBTITLE_ACCESS, USER_MANAGE, resource_delete_scope,
 )
 from backend.app.services.subtitles import _decode_subtitle_text
 
@@ -110,6 +110,10 @@ TOOLS = {
         Tool("movie_visibility", "PATCH", "/movies/{movie_id}/catalog-visibility", "Change a movie's catalog visibility."),
         Tool("movie_resources_sync", "POST", "/movies/{movie_id}/resources/sync", "Synchronize a movie's resources."),
         Tool("movie_resources_attach", "POST", "/movies/{movie_id}/resources/attach", "Attach resources to a movie."),
+        Tool("resources_path_migrate", "POST", "/resources/path-migrate",
+             "Update the location of one existing resource. Set body.dry_run=true to preview.", "user"),
+        Tool("resources_path_prefix_migrate", "POST", "/resources/path-prefix-migrate",
+             "Preview a directory prefix migration. Set body.dry_run=false to apply eligible rows.", "user"),
         Tool("resources_delete", "POST", "/resources/delete-index",
              "Pass resource_id or up to 100 resource_ids and check each data.results entry."),
         Tool("resource_metadata_edit", "PATCH", "/resources/{resource_id}/metadata", "Edit a resource's metadata. episode accepts signed integers including zero, sorted ascending within a season. Set title for a custom name."),
@@ -184,6 +188,7 @@ SCOPE_TOOLS = {
     ),
     USER_MANAGE: ("users_list", "user_detail", "user_visibility", "user_library_rules_update"),
     RESOURCE_CLEANUP: ("resources_delete",),
+    RESOURCE_PATH_MIGRATE: ("resources_path_migrate", "resources_path_prefix_migrate"),
 }
 _TOOL_SCOPES = {name: scope for scope, names in SCOPE_TOOLS.items() for name in names if name != "resources_delete"}
 _SUBTITLE_SETTINGS_TOOLS = {"subtitle_settings", "subtitle_settings_update"}

@@ -35,6 +35,7 @@ from backend.app.metadata.rescrape import movie_metadata_rescrape_service
 from backend.app.models import Library, LibraryMovieMembership, MediaResource, Movie, MovieSeasonMetadata, StorageSource
 from backend.app.providers.base import StorageProviderError
 from backend.app.providers.factory import provider_factory
+from backend.app.security import is_admin_request, is_user_management_enabled
 from backend.app.services.image_assets import (
     IMAGE_KINDS,
     MovieImageAssetError,
@@ -73,6 +74,8 @@ from backend.app.services.resource_governance import (
     normalize_resource_governance_live_check_payload,
     normalize_resource_governance_restore_payload,
 )
+from backend.app.services.resource_migration_paths import MigrationPathError
+from backend.app.services.resource_path_migration import migrate_paths, parse_migration_request
 from backend.app.services.user_access import can_current_user_access_movie_id, clear_user_access_cache
 from backend.app.services.tmdb import scraper
 from backend.app.storage.source_registry import get_source_capabilities
@@ -2191,7 +2194,10 @@ def _build_movie_resource_groups(movie, season_filter=None):
     edited_items = 0
     resource_items = []
     resource_item_map = {}
+    from backend.app.services.subtitle_settings import playback_subtitle_rows
     hydrated_resources = []
+    selected = [r.id for r in resources if _should_hydrate_movie_resource(r, season_filter)]
+    bound, settings = playback_subtitle_rows(selected)
 
     for resource in resources:
         resource_user_history = resource_history_map.get(resource.id)
@@ -2201,7 +2207,9 @@ def _build_movie_resource_groups(movie, season_filter=None):
             "episode": resource.episode,
         }
         if should_hydrate:
-            resource_dict = resource.to_dict(include_subtitle_discovery=True)
+            resource_dict = resource.to_dict(
+                include_subtitle_discovery=True, bound_rows=bound[resource.id], subtitle_settings=settings,
+            )
             resource_dict["user_data"] = resource_user_history
             resource_items.append(resource_dict)
             resource_item_map[resource.id] = resource_dict
@@ -4554,11 +4562,13 @@ def list_movies():
 
     pagination = query.paginate(page=page, per_page=page_size, error_out=False)
     movies_items = pagination.items
+    from backend.app.api.helpers import movie_card_inputs
+    cards = movie_card_inputs(movies_items)
     history_map = get_history_map([movie.id for movie in movies_items])
 
     data = {
         "items": [
-            movie.to_simple_dict(user_history=history_map.get(movie.id))
+            movie.to_simple_dict(user_history=history_map.get(movie.id), **cards[movie.id])
             for movie in movies_items
         ],
         "pagination": build_pagination_meta(pagination, page, page_size)
@@ -4840,6 +4850,8 @@ def refresh_movie_images():
 
 @library_bp.route('/movies/<uuid:id>/images/<kind>', methods=['GET'])
 def get_movie_image_asset(id, kind):
+    if not can_current_user_access_movie_id(id):
+        return api_error(code=40320, msg="Movie is not visible for current user", http_status=403)
     movie = db.session.get(Movie, str(id))
     if not movie:
         return api_error(code=40401, msg="Movie not found", http_status=404)
@@ -4852,6 +4864,8 @@ def get_movie_image_asset(id, kind):
 
 @library_bp.route('/movies/<uuid:id>/seasons/<int:season>/images/poster', methods=['GET'])
 def get_season_poster_asset(id, season):
+    if not can_current_user_access_movie_id(id):
+        return api_error(code=40320, msg="Movie is not visible for current user", http_status=403)
     movie = db.session.get(Movie, str(id))
     if not movie:
         return api_error(code=40401, msg="Movie not found", http_status=404)
@@ -4863,11 +4877,12 @@ def get_season_poster_asset(id, season):
 
 
 def _serve_image_asset(resolve, get_original_url):
+    account_mode = is_user_management_enabled()
     refresh = str(request.args.get("refresh") or "").strip().lower() in ("1", "true", "yes")
     try:
-        asset = resolve(refresh)
+        asset = resolve(refresh and (not account_mode or is_admin_request()))
     except MovieImageAssetError as e:
-        if e.http_status >= 500:
+        if e.http_status >= 500 and not account_mode:
             try:
                 original_url = get_original_url()
             except MovieImageAssetError:
@@ -4885,9 +4900,11 @@ def _serve_image_asset(resolve, get_original_url):
         asset.path,
         mimetype=asset.mimetype,
         conditional=True,
-        max_age=asset.max_age_seconds,
+        max_age=0 if account_mode else asset.max_age_seconds,
     )
-    response.headers["Cache-Control"] = f"public, max-age={asset.max_age_seconds}"
+    response.headers["Cache-Control"] = (
+        "private, no-store" if account_mode else f"public, max-age={asset.max_age_seconds}"
+    )
     response.headers["X-Cyber-Image-Cache"] = asset.cache_status
     response.headers["X-Cyber-Image-Source"] = asset.source
     return response
@@ -4928,6 +4945,48 @@ def list_review_resources():
         "pagination": build_pagination_meta(pagination, page, page_size),
     }
     return api_response(data=data)
+
+
+_PATH_MIGRATION_ERRORS = {
+    "permission_denied": (403, 40310),
+    "outside_root": (403, 40323),
+    "ownership_change": (403, 40324),
+    "resource_not_found": (404, 40421),
+    "source_not_found": (404, 40402),
+    "file_not_found": (422, 42221),
+    "file_check_failed": (422, 42222),
+    "database_unavailable": (503, 50371),
+    "unsupported_database": (503, 50372),
+}
+
+
+def _migration_error(reason, message, data=None):
+    status, code = _PATH_MIGRATION_ERRORS.get(reason, (409, 40971))
+    if reason in {"invalid_request", "invalid_path", "invalid_source"}:
+        status, code = 400, 40071
+    return api_response(data={**(data or {}), "reason": reason}, code=code, msg=message, http_status=status)
+
+
+def _migrate_resource_paths(*, batch):
+    try:
+        spec = parse_migration_request(request.get_json(silent=True), batch=batch)
+        result = migrate_paths(spec)
+    except MigrationPathError as error:
+        return _migration_error(error.reason, str(error))
+    if not batch and result["failed"]:
+        reason = result["items"][0]["reason"]
+        return _migration_error(reason, "Resource migration failed", result)
+    return api_response(data=result)
+
+
+@library_bp.post('/resources/path-migrate')
+def migrate_resource_path():
+    return _migrate_resource_paths(batch=False)
+
+
+@library_bp.post('/resources/path-prefix-migrate')
+def migrate_resource_path_prefix():
+    return _migrate_resource_paths(batch=True)
 
 
 @library_bp.route('/resources/governance-summary', methods=['GET'])

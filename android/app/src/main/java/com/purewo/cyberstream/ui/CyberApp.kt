@@ -74,6 +74,7 @@ import com.purewo.cyberstream.AppViewModel
 import com.purewo.cyberstream.Gate
 import com.purewo.cyberstream.PlaybackViewModel
 import com.purewo.cyberstream.R
+import com.purewo.cyberstream.data.AuthStatus
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.PlayOptions
 import com.purewo.cyberstream.data.ResourceCatalog
@@ -104,8 +105,8 @@ import com.purewo.cyberstream.ui.theme.skin
 
 val LocalContainer = staticCompositionLocalOf<AppContainer> { error("AppContainer missing") }
 
-/** 当前账号能否管理专辑。后端同样会校验，这里只决定是否显示入口。 */
-val LocalCanManage = staticCompositionLocalOf { false }
+/** 当前账号。后端会逐项校验权限，这里只决定显示哪些入口。 */
+val LocalAuth = staticCompositionLocalOf<AuthStatus> { error("AuthStatus missing") }
 
 @Composable
 inline fun <reified VM : ViewModel> containerViewModel(crossinline create: (AppContainer) -> VM): VM {
@@ -158,8 +159,9 @@ class CyberActions(
         if (!nav.popBackStack("albums", inclusive = false)) selectTab("albums")
     }
 
-    fun browse(title: String, libraryId: String? = null, genre: String? = null) = nav.navigate(
-        "browse?title=${Uri.encode(title)}&library=${Uri.encode(libraryId.orEmpty())}&genre=${Uri.encode(genre.orEmpty())}",
+    /** manage 表示当前账号可以管理这个专辑。 */
+    fun browse(title: String, libraryId: String? = null, genre: String? = null, manage: Boolean = false) = nav.navigate(
+        "browse?title=${Uri.encode(title)}&library=${Uri.encode(libraryId.orEmpty())}&genre=${Uri.encode(genre.orEmpty())}&manage=$manage",
     )
 
     fun back() {
@@ -210,7 +212,7 @@ fun CyberApp(container: AppContainer, app: AppViewModel, playback: PlaybackViewM
                         is Gate.Failed -> SafePage { OfflineScreens(container, app, playback, state.message, settings.apiBase) }
                         Gate.Login -> SafePage { LoginScreen(app, settings.apiBase) }
                         is Gate.Ready -> key(state.sessionKey) {
-                            CompositionLocalProvider(LocalCanManage provides state.auth.canManage) { MainScreens(container, app, playback, state) }
+                            CompositionLocalProvider(LocalAuth provides state.auth) { MainScreens(container, app, playback, state) }
                         }
                     }
                 }
@@ -283,11 +285,11 @@ private fun MainScreens(container: AppContainer, app: AppViewModel, playback: Pl
             composable("library-config/{id}") { SafePage { LibraryConfigScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable("library-folder/{id}") { SafePage { FolderPickerScreen(actions, it.arguments?.getString("id").orEmpty()) } }
             composable(
-                "browse?title={title}&library={library}&genre={genre}",
-                listOf("title", "library", "genre").map { navArgument(it) { defaultValue = "" } },
+                "browse?title={title}&library={library}&genre={genre}&manage={manage}",
+                listOf("title", "library", "genre", "manage").map { navArgument(it) { defaultValue = "" } },
             ) { entry ->
                 fun arg(name: String) = entry.arguments?.getString(name)?.ifEmpty { null }
-                SafePage { LibraryScreen(actions, arg("title") ?: "片库", arg("library"), arg("genre"), isTab = false) }
+                SafePage { LibraryScreen(actions, arg("title") ?: "片库", arg("library"), arg("genre"), isTab = false, manageable = arg("manage") == "true") }
             }
             composable(
                 "detail/{id}?season={season}",

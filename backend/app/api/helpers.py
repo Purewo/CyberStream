@@ -6,6 +6,28 @@ from backend.app.services.mcp_scopes import HISTORY_SYNC, request_allows_scope
 from backend.app.services.user_access import can_current_user_access_movie_id, current_user_id_for_personal_data
 
 
+def movie_card_inputs(movies):
+    """Batch only visible resources for this page, with no cross-request cache."""
+    from sqlalchemy.orm import joinedload, load_only
+    from backend.app.models import Movie, MovieSeasonMetadata
+
+    inputs = {m.id: dict(resources=[], seasons=[]) for m in movies}
+    ids = list(inputs)
+    for start in range(0, len(ids), 400):
+        page = ids[start:start + 400]
+        # Populate the existing Movie instances' scalar lock relationship.
+        Movie.query.options(load_only(Movie.id), joinedload(Movie.metadata_lock)).filter(Movie.id.in_(page)).all()
+        for row in MediaResource.query.options(load_only(
+            MediaResource.id, MediaResource.movie_id, MediaResource.source_id, MediaResource.season,
+            MediaResource.episode, MediaResource.tech_specs, MediaResource.metadata_edited_at,
+            MediaResource.title, MediaResource.overview,
+        )).filter(MediaResource.movie_id.in_(page)):
+            inputs[row.movie_id]['resources'].append(row)
+        for row in MovieSeasonMetadata.query.filter(MovieSeasonMetadata.movie_id.in_(page)):
+            inputs[row.movie_id]['seasons'].append(row)
+    return inputs
+
+
 def get_json_object_payload():
     payload = request.get_json(silent=True)
     return payload if isinstance(payload, dict) else {}

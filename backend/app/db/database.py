@@ -438,6 +438,34 @@ class MovieDatabaseAdapter:
         logger.info("Recovered media resource upsert after duplicate race source_id=%s path=%s", source_id, rel_path)
         return {"msg": "Saved", "title": movie.title, "deduped": True}
 
+    def insert_personal_resource(self, meta_data, resource_info, source_id, library_id):
+        """Append one exact resource without replacing siblings or editing a shared movie."""
+        identity = str(meta_data.get("tmdb_id") or "").strip()
+        if not identity:
+            raise ValueError("Missing movie identity")
+        if self._is_local_fallback_identity(identity):
+            identity = f"loc-{library_id}-{identity[4:]}"
+        path = resource_info["path"]
+        try:
+            if self.is_file_processed(source_id, path):
+                return
+            movie = Movie.query.filter_by(tmdb_id=identity).first()
+            if not movie:
+                movie = Movie(tmdb_id=identity)
+                self._apply_movie_metadata(movie, meta_data, overwrite=True)
+                db.session.add(movie)
+                db.session.flush()
+                self.sync_movie_season_metadata(movie, meta_data.get("season_metadata"))
+                self._apply_pending_review_default(movie, created=True)
+            resource = MediaResource(movie_id=movie.id, source_id=source_id, path=path)
+            self._apply_resource_fields(resource, movie, resource_info, path,
+                                        self._build_resource_tech_specs(resource_info))
+            db.session.add(resource)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+
     def upsert_movie(self, meta_data, resource_info, source_id):
         """
         source_id: 必须指定该文件来自哪个存储源

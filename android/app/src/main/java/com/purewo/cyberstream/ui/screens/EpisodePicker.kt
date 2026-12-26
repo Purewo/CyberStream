@@ -180,7 +180,8 @@ fun EpisodeHeader(
                 color = skin.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold,
             )
             Box(Modifier.weight(1f)) {
-                if (seasons.size > 1) SeasonMenu(seasons, season, picker.total, onSeason)
+                val waiting = seasons.firstOrNull { it.season == season }?.takeIf { !it.loaded }
+                if (seasons.size > 1) SeasonMenu(seasons, season, waiting?.episodeCount ?: picker.total, onSeason)
                 else Text("共 ${picker.total} 集", color = skin.textMuted, fontSize = 12.sp)
             }
             LayoutSwitch(picker.list, picker.onList)

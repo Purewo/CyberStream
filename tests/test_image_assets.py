@@ -17,6 +17,7 @@ from backend.app import create_app
 from backend.app.extensions import db
 from backend.app.models import Movie, MovieSeasonMetadata
 from backend.app.security import _normal_user_can_access_route
+from backend.app.services.image_assets import sync_movie_image_asset_to_cdn
 
 
 JPEG_BYTES = b"\xff\xd8\xff\xe0poster-data\xff\xd9"
@@ -76,6 +77,33 @@ class MovieImageAssetTests(unittest.TestCase):
         db.drop_all()
         self.ctx.pop()
         shutil.rmtree(self.cache_dir, ignore_errors=True)
+
+    def test_account_mode_serves_artwork_without_public_caching_or_upload(self):
+        movie = self._movie()
+        self.app.config.update(
+            USER_MANAGEMENT_ENABLED=True, AUTH_ENABLED=True, API_TOKEN="test-token",
+            IMAGE_ASSET_PUBLIC_BASE_URL="https://assets.example",
+        )
+        path = f"/api/v1/movies/{movie.id}/images/poster"
+        auth = {"Authorization": "Bearer test-token"}
+        self.assertEqual(401, self.client.get(path).status_code)
+        with (
+            patch("backend.app.services.image_assets.requests.Session.get", return_value=FakeImageResponse()) as fetch,
+            patch("backend.app.services.image_assets.supercdn_auto_upload_images_enabled", return_value=True),
+            patch("backend.app.services.image_assets.upload_file_to_supercdn") as upload,
+        ):
+            response = self.client.get(path, headers=auth)
+            self.assertEqual(200, response.status_code)
+            self.assertEqual(JPEG_BYTES, response.data)
+            self.assertEqual("private, no-store", response.headers["Cache-Control"])
+            revalidation = self.client.get(path, headers={"If-None-Match": response.headers["ETag"]})
+            self.assertEqual(401, revalidation.status_code)
+            fetch.assert_called_once()
+            self.assertEqual("authenticated_image", sync_movie_image_asset_to_cdn(movie, "poster")["reason"])
+            upload.assert_not_called()
+        artwork = movie.to_simple_dict()["poster_asset_urls"]
+        self.assertEqual(path, artwork["primary_url"])
+        self.assertEqual([], artwork["fallback_urls"])
 
     def _movie(self, cover="https://image.tmdb.org/t/p/w500/poster.jpg", background_cover=None, scraper_source="TMDB"):
         movie = Movie(

@@ -15,6 +15,7 @@ import android.widget.TextView
 import androidx.media3.common.util.UnstableApi
 import androidx.test.core.app.ApplicationProvider
 import com.purewo.cyberstream.R
+import com.purewo.cyberstream.playback.SeasonLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -42,10 +43,13 @@ import java.io.File
 class PlayerLocalPlaybackTest {
     @get:Rule val folder = TemporaryFolder()
     private var controller: ActivityController<PlayerActivity>? = null
+    private var movieSeasons: JSONArray? = null
+    private var sessionId = ""
 
     @After
     fun close() {
         controller?.pause()?.stop()?.destroy()
+        SeasonLoader.close()
     }
 
     private fun resource(id: String, episode: Int?, local: File?) = JSONObject()
@@ -61,8 +65,9 @@ class PlayerLocalPlaybackTest {
 
     private fun launch(kind: String, initial: String, vararg resources: JSONObject): PlayerActivity {
         val id = "session-${System.nanoTime()}"
+        sessionId = id
         val json = JSONObject().put("version", 2).put("sessionId", id).put("initialResourceId", initial).put("startTimeMs", 42_000)
-            .put("contentKind", kind).put("movie", JSONObject().put("title", "夜航星")).put("resources", JSONArray(resources.toList()))
+            .put("contentKind", kind).put("movie", JSONObject().put("title", "夜航星").put("seasons", movieSeasons)).put("resources", JSONArray(resources.toList()))
         PlayerActivity.storeSession(id, json.toString())
         val intent = Intent(ApplicationProvider.getApplicationContext(), PlayerActivity::class.java)
             .putExtra(PlayerActivity.EXTRA_SESSION_ID, id).putExtra(PlayerActivity.EXTRA_CELLULAR_NETWORK_FOR_TESTING, true)
@@ -233,6 +238,77 @@ class PlayerLocalPlaybackTest {
         cells(grid())[0].performClick()
         idle()
         assertEquals("夜航星 · 幕后花絮", activity.findViewById<TextView>(R.id.player_title).text.toString())
+    }
+
+    private fun seasons(secondLoaded: Boolean, second: List<String>) = JSONArray(
+        listOf(
+            JSONObject().put("season", 1).put("displayTitle", "第 1 季").put("resourceIds", JSONArray(listOf("e1", "e2"))),
+            JSONObject().put("season", 2).put("displayTitle", "第 2 季").put("resourceIds", JSONArray(second)).put("episodeCount", 2)
+                .apply { if (!secondLoaded) put("loaded", false) },
+        ),
+    )
+
+    private val firstSeason get() = arrayOf(resource("e1", 1, null), resource("e2", 2, null))
+    private val secondSeason get() = arrayOf(resource("f1", 1, null).put("season", 2), resource("f2", 2, null).put("season", 2))
+
+    private fun twoSeasons(initial: String): PlayerActivity {
+        movieSeasons = seasons(false, listOf("f1", "f2"))
+        return launch("series", initial, *firstSeason).also(::allowCellular)
+    }
+
+    private fun completeSession() = JSONObject().put("resources", JSONArray(listOf(*firstSeason, *secondSeason)))
+        .put("movie", JSONObject().put("seasons", seasons(true, listOf("f1", "f2"))))
+
+    @Test
+    fun nextEpisodeCrossesIntoASeasonThatIsNotLoadedYet() {
+        val activity = twoSeasons("e2")
+        var calls = 0
+        var available = false
+        SeasonLoader.open(sessionId) { season -> calls++; assertEquals(2, season); completeSession().takeIf { available } }
+        val next = activity.findViewById<View>(R.id.next_episode_button)
+        assertTrue(next.isEnabled)
+        next.performClick()
+        idle()
+        // 加载失败时继续播放当前集，再点一次即重试。
+        assertEquals("e2", activity.currentResourceIdForTesting())
+        available = true
+        next.performClick()
+        idle()
+        assertEquals("f1", activity.currentResourceIdForTesting())
+        next.performClick()
+        idle()
+        assertEquals("f2", activity.currentResourceIdForTesting())
+        assertFalse(next.isEnabled)
+        assertEquals(2, calls)
+        // 回到上一季不再请求。
+        repeat(2) { activity.findViewById<View>(R.id.previous_episode_button).performClick(); idle() }
+        assertEquals("e2", activity.currentResourceIdForTesting())
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun seasonMenuLoadsTheSelectedSeasonAndOffersRetry() {
+        val activity = twoSeasons("e1")
+        var calls = 0
+        SeasonLoader.open(sessionId) { calls++; completeSession().takeIf { calls > 1 } }
+        activity.findViewById<View>(R.id.source_button).performClick()
+        layout(activity)
+        val items = activity.findViewById<LinearLayout>(R.id.side_panel_items)
+        fun grid() = items.getChildAt(items.childCount - 1) as GridLayout
+        fun text(view: View) = ((view as ViewGroup).getChildAt(0) as TextView).text.toString()
+        activity.findViewById<View>(R.id.panel_season).performClick()
+        assertEquals(0, calls)
+        cells(grid())[1].performClick()
+        layout(activity)
+        assertEquals("加载失败，点按重试", text(cells(grid()).single()))
+        assertTrue(activity.findViewById<TextView>(R.id.panel_season).text.contains("2 集"))
+        cells(grid()).single().performClick()
+        layout(activity)
+        assertEquals(2, calls)
+        assertEquals(listOf("第 1 集", "第 2 集"), cells(grid()).map { it.contentDescription })
+        cells(grid())[1].performClick()
+        idle()
+        assertEquals("f2", activity.currentResourceIdForTesting())
     }
 
     @Test

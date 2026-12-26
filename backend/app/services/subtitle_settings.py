@@ -4,7 +4,7 @@ from datetime import datetime
 from flask import has_app_context, has_request_context
 
 from backend.app.extensions import db
-from backend.app.security import get_current_user, is_admin_request, is_user_management_enabled
+from backend.app.security import get_current_user, is_user_management_enabled
 from backend.app.services.mcp_scopes import SUBTITLE_ACCESS, request_allows_scope
 
 
@@ -69,7 +69,6 @@ def _use_user_settings():
         and has_request_context()
         and is_user_management_enabled()
         and _current_request_user()
-        and not is_admin_request()
     )
 
 
@@ -131,9 +130,38 @@ def build_subtitle_settings_payload(resource, row=None):
     }
 
 
-def get_subtitle_settings_for_playback(resource):
+def playback_subtitle_rows(resource_ids):
+    """Only batch authorized resources selected for this season and this viewer."""
+    from backend.app.models import ResourceSubtitle, ResourceSubtitleSetting, UserSubtitleSetting
+
+    bound = {rid: [] for rid in resource_ids}
+    settings = {}
+    user = _current_request_user() if _use_user_settings() else None
+    for start in range(0, len(resource_ids), 400):
+        ids = resource_ids[start:start + 400]
+        for row in ResourceSubtitle.query.filter(ResourceSubtitle.resource_id.in_(ids)):
+            bound[row.resource_id].append(row)
+        if not request_allows_scope(SUBTITLE_ACCESS):
+            continue
+        model = UserSubtitleSetting if user else ResourceSubtitleSetting
+        query = model.query.filter(model.resource_id.in_(ids))
+        if user:
+            query = query.filter_by(user_id=user.id)
+        settings.update((row.resource_id, row) for row in query)
+    return bound, settings
+
+
+def get_subtitle_settings_for_playback(resource, settings=None):
     if not request_allows_scope(SUBTITLE_ACCESS):
         return {}
+    if settings is not None:
+        row = settings.get(_resource_id(resource))
+        return {
+            "settings": _row_to_settings(row),
+            "settings_customized": row is not None,
+            "settings_source": ("user" if _use_user_settings() else "resource") if row else "default",
+            "settings_updated_at": _isoformat(row.updated_at) if row else None,
+        }
     payload = build_subtitle_settings_payload(resource)
     return {
         "settings": payload["settings"],

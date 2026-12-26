@@ -102,12 +102,12 @@ curl -i http://127.0.0.1:5004/api/v1/health
 ### 2.4 公网健康检查
 
 ```bash
-curl -i https://cyberstream.gameuniverse.top:40160/
-curl -i https://cyberstream.gameuniverse.top:40160/api/v1/health
-curl -i https://cyberstream.gameuniverse.top:40160/api/v1/openapi.json
+curl -i https://cyberstream.example/
+curl -i https://cyberstream.example/api/v1/health
+curl -i https://cyberstream.example/api/v1/openapi.json
 CYBER_BACKEND_SMOKE_USERNAME=<username> \
 CYBER_BACKEND_SMOKE_PASSWORD=<password> \
-./scripts/backend_smoke_check.py --base-url https://cyberstream.gameuniverse.top:40160 \
+./scripts/backend_smoke_check.py --base-url https://cyberstream.example \
   --expected-version 1.21.0 \
   --expected-openapi-version 1.21.0-beta
 ```
@@ -847,7 +847,7 @@ curl -s http://127.0.0.1:5004/api/v1/user/history
 ## 10. 每次发布前建议人工确认的问题
 
 1. 本地 5004 是否正常
-2. 当前公网入口 `https://cyberstream.gameuniverse.top:40160` 是否正常
+2. 当前公网入口 `https://cyberstream.example` 是否正常
 3. 扫描状态接口是否正常
 4. 电影列表是否正常
 5. 至少一个资源是否能播放
@@ -861,7 +861,7 @@ curl -s http://127.0.0.1:5004/api/v1/user/history
 
 - 服务可在本地 `5004` 启动
 - `GET /` 本地访问正常
-- `GET /` 公网访问正常：当前入口为 `https://cyberstream.gameuniverse.top:40160`
+- `GET /` 公网访问正常：当前入口为 `https://cyberstream.example`
 - 公网接口返回的后端生成 URL 应与实际入口 scheme 一致；当前入口统一返回 `https://...`
 - nginx 将公网 `40160` HTTPS 映射到本机 `5004`
 - `cyberstream-backend`、`nginx`、`cyberstream-alist`、`cyberstream-openlist`、`ddns-go` 均为 `active`

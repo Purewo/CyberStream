@@ -70,7 +70,6 @@ import com.purewo.cyberstream.ui.Capsule
 import com.purewo.cyberstream.ui.CyberActions
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
-import com.purewo.cyberstream.ui.LocalCanManage
 import com.purewo.cyberstream.ui.LocalContainer
 import com.purewo.cyberstream.ui.LocalTopNav
 import com.purewo.cyberstream.ui.LocalWide
@@ -213,6 +212,7 @@ fun LibraryScreen(
     libraryId: String? = null,
     initialGenre: String? = null,
     isTab: Boolean = true,
+    manageable: Boolean = false,
 ) {
     val viewModel = containerViewModel { LibraryViewModel(it, libraryId, initialGenre) }
     val movies by viewModel.movies.collectAsStateWithLifecycle()
@@ -221,8 +221,6 @@ fun LibraryScreen(
     val names by LocalContainer.current.libraryChanges.names.collectAsStateWithLifecycle()
     val removal by viewModel.removal.collectAsStateWithLifecycle()
     var confirming by remember { mutableStateOf(false) }
-    // 收藏是后端生成的虚拟专辑，不能手动管理。
-    val manageable = libraryId != null && libraryId != FAVORITES_LIBRARY && LocalCanManage.current
     BackHandler(enabled = removal.active, onBack = viewModel::cancelRemoval)
 
     Column(Modifier.fillMaxSize()) {
@@ -247,8 +245,8 @@ fun LibraryScreen(
             emptyTitle = if (libraryId != null && filter == LibraryFilter()) "专辑里还没有影片" else "没有符合条件的影片",
             emptyDetail = when {
                 libraryId == null || filter != LibraryFilter() -> "换个筛选条件试试。"
-                LocalCanManage.current -> "点右上角的加号，从片库中挑选。"
-                else -> "管理员添加后会显示在这里。"
+                manageable -> "点右上角的加号从片库中挑选，或在专辑设置里添加目录并扫描。"
+                else -> "有新影片后会显示在这里。"
             },
         ) { movie ->
             when {
@@ -350,8 +348,6 @@ private fun FilterSheet(title: String, choices: List<FilterChoice>, onSelect: (L
         }
     }
 }
-
-private const val FAVORITES_LIBRARY = "favorites"
 
 /** 横屏片墙的列数，按宽度取 5 到 7 列。 */
 fun wideColumns(width: Dp) = (width / 140.dp).toInt().coerceIn(5, 7)

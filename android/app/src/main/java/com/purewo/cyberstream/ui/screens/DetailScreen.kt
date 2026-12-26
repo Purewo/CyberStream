@@ -105,7 +105,7 @@ import com.purewo.cyberstream.ui.DownloadSummary
 import com.purewo.cyberstream.ui.EpisodeRow
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
-import com.purewo.cyberstream.ui.LocalCanManage
+import com.purewo.cyberstream.ui.LocalAuth
 import com.purewo.cyberstream.ui.LocalContainer
 import com.purewo.cyberstream.ui.LocalTopNav
 import com.purewo.cyberstream.ui.LocalWide
@@ -158,7 +158,10 @@ data class DetailState(
     val favorite: Boolean = false,
     val favoriteBusy: Boolean = false,
     val subtitles: ApiResult<List<SubtitleInfo>>? = null,
-)
+) {
+    /** 当前季的分集已可显示。 */
+    val seasonReady get() = catalog != null && catalog.seasons.firstOrNull { it.season == season }?.loaded != false
+}
 
 class DetailViewModel(
     private val container: AppContainer,
@@ -170,19 +173,20 @@ class DetailViewModel(
     val state = mutableState.asStateFlow()
     private var seenRevision = -1
     private var subtitleJob: Job? = null
+    private var catalogJob: Job? = null
 
     fun sync(revision: Int) {
         if (seenRevision == revision) return
         val first = seenRevision < 0
         seenRevision = revision
-        if (first) load() else viewModelScope.launch { loadCatalog() }
+        if (first) load() else startCatalog()
     }
 
     fun load() {
-        mutableState.update { it.copy(loading = it.catalog == null, error = null, detailError = null) }
+        mutableState.update { it.copy(loading = !it.seasonReady, error = null, detailError = null) }
         viewModelScope.launch { loadDetail() }
         viewModelScope.launch {
-            loadCatalog()
+            startCatalog().join()
             if (state.value.related.isEmpty()) {
                 val series = state.value.catalog?.seasons?.isNotEmpty() == true
                 val related = container.api.related(movieId, series).getOrNull().orEmpty().distinctBy { it.key }
@@ -209,8 +213,15 @@ class DetailViewModel(
         }
     }
 
+    /** 只保留最后一次请求，快速换季时旧结果不会覆盖新选择。 */
+    private fun startCatalog(): Job {
+        catalogJob?.cancel()
+        return viewModelScope.launch { loadCatalog() }.also { catalogJob = it }
+    }
+
+    /** 播放后重新读取时只取当前季，其他季回到未加载，再次选择时取最新内容。 */
     private suspend fun loadCatalog() {
-        when (val result = container.api.resources(movieId)) {
+        when (val result = container.api.seasonCatalog(movieId, state.value.season ?: state.value.movie?.entrySeason)) {
             is ApiResult.Ok -> mutableState.update { state ->
                 val selected = result.data.seasons.firstOrNull { it.season == state.season } ?: result.data.defaultSeason(targetSeason)
                 state.copy(catalog = result.data, season = selected?.season, loading = false, error = null)
@@ -251,7 +262,25 @@ class DetailViewModel(
         }
     }
 
-    fun selectSeason(season: Int) = mutableState.update { it.copy(season = season) }
+    fun selectSeason(season: Int) {
+        // 取消的可能是播放后的刷新，此时已加载的内容仍然可用。
+        catalogJob?.cancel()
+        mutableState.update { state -> state.copy(season = season, error = null).let { it.copy(loading = !it.seasonReady) } }
+        if (state.value.seasonReady) return
+        catalogJob = viewModelScope.launch {
+            val result = container.api.resources(movieId, season)
+            mutableState.update { state ->
+                when (result) {
+                    is ApiResult.Ok -> {
+                        val catalog = state.catalog?.merge(result.data) ?: result.data
+                        val selected = catalog.seasons.firstOrNull { it.season == season } ?: catalog.seasons.firstOrNull { it.loaded }
+                        state.copy(catalog = catalog, season = selected?.season, loading = false)
+                    }
+                    is ApiResult.Fail -> state.copy(loading = false, error = result.describe("播放资源加载失败"))
+                }
+            }
+        }
+    }
 
     fun loadSubtitles(resourceId: String) {
         subtitleJob?.cancel()
@@ -275,7 +304,7 @@ fun DetailScreen(actions: CyberActions, playback: PlaybackViewModel, movieId: St
     LaunchedEffect(Unit) { viewModel.refreshFavorite() }
     var showSubtitles by rememberSaveable { mutableStateOf(false) }
     var addingToLibrary by rememberSaveable { mutableStateOf(false) }
-    val onAddToLibrary = { addingToLibrary = true }.takeIf { LocalCanManage.current }
+    val onAddToLibrary = { addingToLibrary = true }.takeIf { LocalAuth.current.canOwn }
 
     val movie = state.movie
     Box(Modifier.fillMaxSize()) {
@@ -313,7 +342,8 @@ private fun DetailContent(
     val catalog = state.catalog
     val group = catalog?.seasons?.firstOrNull { it.season == state.season }
     val resume = remember(catalog, group, history, movie) { catalog?.let { resolveResume(it, group, movie, history) } }
-    val first = catalog?.let { c -> group?.let(c::inSeason)?.firstOrNull() ?: c.resources.firstOrNull() }
+    // 当前季未加载时不能退回其他季的第一集。
+    val first = catalog?.let { c -> (group?.let(c::inSeason) ?: c.resources).firstOrNull() }
     val target = resume?.resource ?: first
     val card = movie.seasonCards.firstOrNull { it.season == state.season }
     val posters = movie.postersFor(state.season)

@@ -212,4 +212,19 @@ class ParsersTest {
         assertEquals(listOf(false, true), subtitles.map { it.isDefault })
         assertEquals("简体", subtitles[1].language)
     }
+
+    @Test
+    fun libraryManagementFollowsOwnership() {
+        fun auth(id: Long?, role: String) = AuthStatus(true, true, role, id, null, null)
+        val libraries = Parsers.libraries(
+            JSONArray(
+                """[{"id":1,"name":"我的","owner_user_id":7},{"id":2,"name":"共享","owner_user_id":8},{"id":3,"name":"旧库"},
+                {"id":4,"name":"收藏","is_virtual":true,"owner_user_id":7},{"id":5,"name":"只读","owner_user_id":7,"can_manage":false}]""",
+            ),
+        )
+        assertEquals(listOf("1"), libraries.filter(auth(7, "user")::canManage).map { it.id })
+        assertEquals(listOf("1", "2", "3"), libraries.filter(auth(9, "admin")::canManage).map { it.id })
+        // 归属不明时不给普通账号管理入口，账号 ID 缺失也不能误配。
+        assertEquals(emptyList<String>(), libraries.filter(auth(null, "user")::canManage).map { it.id })
+    }
 }

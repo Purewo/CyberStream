@@ -9,6 +9,8 @@ import { MovieCard } from '../components/movies/Cards';
 import { Movie, Category } from '../types';
 import { FEATURED_MOVIE } from '../constants';
 import { homeService, movieService } from '../api';
+import type { AuthStatus } from '../api/auth';
+import { isNormalUserAccount } from './accountAccess';
 
 type CategoryStyle = { icon: React.ReactNode; colorClass: string; bgClass: string };
 
@@ -108,7 +110,11 @@ const getCategoryStyle = (key: string, title: string): CategoryStyle => {
   return FALLBACK_CATEGORY_STYLE;
 };
 
-let cachedHomepageData: { hero: Movie | null, sections: any[] } | null = null;
+let cachedHomepageData: { scopeKey: string; hero: Movie | null; sections: any[] } | null = null;
+
+export function clearHomepageCache() {
+  cachedHomepageData = null;
+}
 
 const CategoryRow: React.FC<{ section: any; onMovieSelect: (m: Movie) => void; onViewMore: (id: string) => void }> = ({ section, onMovieSelect, onViewMore }) => { 
   const scrollRef = useRef<HTMLDivElement>(null); 
@@ -143,18 +149,39 @@ const CategoryRow: React.FC<{ section: any; onMovieSelect: (m: Movie) => void; o
   ); 
 };
 
-export const Home = ({ onMovieSelect, onViewMore, onRequestBindStorage }: { onMovieSelect: (m: Movie) => void; onViewMore: (id: string) => void; onRequestBindStorage?: () => void }) => {
+export const Home = ({
+  onMovieSelect,
+  onViewMore,
+  onRequestBindStorage,
+  authScopeKey = 'local',
+  authStatus = null,
+}: {
+  onMovieSelect: (m: Movie) => void;
+  onViewMore: (id: string) => void;
+  onRequestBindStorage?: () => void;
+  authScopeKey?: string | null;
+  authStatus?: AuthStatus | null;
+}) => {
+  const scopeKey = authScopeKey || 'local';
+  const isNormalUser = isNormalUserAccount(authStatus);
   const [heroMovie, setHeroMovie] = useState<Movie>(() => {
-     if (cachedHomepageData && cachedHomepageData.hero) return cachedHomepageData.hero;
+     if (cachedHomepageData && cachedHomepageData.scopeKey === scopeKey && cachedHomepageData.hero) {
+       return cachedHomepageData.hero;
+     }
      return FEATURED_MOVIE;
   });
   
-  const [sections, setSections] = useState<any[]>(cachedHomepageData?.sections || []);
+  const [sections, setSections] = useState<any[]>(
+    cachedHomepageData && cachedHomepageData.scopeKey === scopeKey ? cachedHomepageData.sections : []
+  );
 
   useEffect(() => {
+    let cancelled = false;
+
     const fetchHomepageData = async () => {
       try {
         const data = await homeService.getHomepage();
+        if (cancelled) return;
         if (data) {
           const hero = data.hero?.movie ? movieService.flattenMovies([data.hero.movie])[0] : FEATURED_MOVIE;
 
@@ -165,40 +192,48 @@ export const Home = ({ onMovieSelect, onViewMore, onRequestBindStorage }: { onMo
 
           setHeroMovie(hero);
           setSections(mappedSections);
-          cachedHomepageData = { hero, sections: mappedSections };
+          cachedHomepageData = { scopeKey, hero, sections: mappedSections };
         } else {
           // Fallback if the API is not available
           console.warn("Homepage API returned null. Falling back to default featured movie.");
           setHeroMovie(FEATURED_MOVIE);
+          setSections([]);
         }
       } catch (err) {
-        console.error("Home initialization failed", err);
+        if (!cancelled) console.error("Home initialization failed", err);
       }
     };
 
-    if (!cachedHomepageData) {
-      fetchHomepageData();
+    if (!cachedHomepageData || cachedHomepageData.scopeKey !== scopeKey) {
+      cachedHomepageData = null;
+      setHeroMovie(FEATURED_MOVIE);
+      setSections([]);
+      void fetchHomepageData();
+    } else {
+      setHeroMovie(cachedHomepageData.hero || FEATURED_MOVIE);
+      setSections(cachedHomepageData.sections || []);
     }
 
     // 「主页设置」保存后会派发这个事件 —— 失效模块缓存并重新拉一次。
     // 不重启首页组件就能立刻看到改后的 hero / sections。
     const onConfigUpdated = () => {
       cachedHomepageData = null;
-      fetchHomepageData();
+      void fetchHomepageData();
     };
     window.addEventListener('homepage-config-updated', onConfigUpdated);
     // 资源库扫描结束 → 首页推荐 / 精选可能变化，缓存失效后重新拉一次。
     // 用户对 ScanProgressBar 完成不再需要手动刷新页面就能看到新增内容。
     const onScanCompleted = () => {
       cachedHomepageData = null;
-      fetchHomepageData();
+      void fetchHomepageData();
     };
     window.addEventListener('cyber:scan:completed', onScanCompleted);
     return () => {
+      cancelled = true;
       window.removeEventListener('homepage-config-updated', onConfigUpdated);
       window.removeEventListener('cyber:scan:completed', onScanCompleted);
     };
-  }, []);
+  }, [scopeKey]);
 
   // 真正的空：后端没返任何分组（无任何已挂载存储 / 已扫描资源）。
   // 用 sections.length 判定而不是 heroMovie——后端在没数据时仍然会返默认
@@ -249,7 +284,9 @@ export const Home = ({ onMovieSelect, onViewMore, onRequestBindStorage }: { onMo
           </button>
 
           <p className="text-[11px] text-gray-600 mt-8 font-['Rajdhani'] tracking-widest uppercase">
-            支持 阿里云盘 · 百度网盘 · 夸克 · 天翼 · 115 · WebDAV · 本地目录
+            {isNormalUser
+              ? '支持 阿里云盘 · 百度网盘 · 夸克 · 天翼 · 115 · 光鸭 · 123网盘'
+              : '支持 阿里云盘 · 百度网盘 · 夸克 · 天翼 · 115 · WebDAV · 本地目录'}
           </p>
         </div>
       </div>

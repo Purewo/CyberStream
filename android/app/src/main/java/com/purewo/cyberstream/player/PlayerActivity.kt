@@ -51,6 +51,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -90,6 +91,7 @@ import com.purewo.cyberstream.data.episodeRanges
 import com.purewo.cyberstream.R
 import com.purewo.cyberstream.playback.PlaybackProgress
 import com.purewo.cyberstream.playback.PlaybackProgressBus
+import com.purewo.cyberstream.playback.SeasonLoader
 import com.purewo.cyberstream.playback.SubtitleSource
 import com.purewo.cyberstream.playback.playSources
 import com.purewo.cyberstream.playback.sourceSpecs
@@ -106,6 +108,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -259,7 +262,12 @@ class PlayerActivity : AppCompatActivity() {
         val season: Int?,
         val title: String,
         val resourceIds: Set<String>,
+        /** 服务器上还有未取到的分集，切到这一季时加载。 */
+        val pending: Boolean = false,
+        val episodeCount: Int? = null,
     )
+
+    private enum class SeasonLoad { LOADING, FAILED }
 
     private enum class PlayerGesture {
         NONE,
@@ -409,6 +417,8 @@ class PlayerActivity : AppCompatActivity() {
     private var resources = JSONArray()
     private var seasonSections: List<SeasonSection> = emptyList()
     private var activeSeasonKey: String? = null
+    private val seasonLoads = mutableMapOf<String, SeasonLoad>()
+    private val seasonWaiters = mutableMapOf<String, MutableList<(Boolean) -> Unit>>()
     private var currentResource: JSONObject? = null
     private var contentKind = "movie"
     /** 当前播放的是已下载文件，而不是 currentResource 的在线地址。 */
@@ -1711,6 +1721,7 @@ class PlayerActivity : AppCompatActivity() {
         }.toSet()
         val idsBySeason = linkedMapOf<Int, LinkedHashSet<String>>()
         val titlesBySeason = mutableMapOf<Int, String>()
+        val pendingSeasons = mutableMapOf<Int, Int?>()
 
         val metadataSeasons = session.optJSONObject("movie")?.optJSONArray("seasons")
         if (metadataSeasons != null) {
@@ -1728,6 +1739,9 @@ class PlayerActivity : AppCompatActivity() {
                 titlesBySeason[season] = metadata.optString("displayTitle")
                     .takeIf { it.isNotBlank() }
                     ?: "第 ${season} 季"
+                if (!metadata.optBoolean("loaded", true)) {
+                    pendingSeasons[season] = metadata.optInt("episodeCount").takeIf { it > 0 }
+                }
             }
         }
 
@@ -1748,7 +1762,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         val seasonEntries = idsBySeason.entries
-            .filter { it.value.isNotEmpty() }
+            .filter { it.value.isNotEmpty() || it.key in pendingSeasons }
             .sortedBy { it.key }
             .map { (season, ids) ->
                 SeasonSection(
@@ -1756,6 +1770,8 @@ class PlayerActivity : AppCompatActivity() {
                     season = season,
                     title = titlesBySeason[season] ?: "第 ${season} 季",
                     resourceIds = ids,
+                    pending = season in pendingSeasons,
+                    episodeCount = pendingSeasons[season],
                 )
             }
         if (seasonEntries.isEmpty()) {
@@ -1813,14 +1829,15 @@ class PlayerActivity : AppCompatActivity() {
         return groups.map { (key, groupedResources) -> EpisodeGroup(key, groupedResources) }
     }
 
+    private fun episodeCount(section: SeasonSection): Int =
+        section.episodeCount?.takeIf { section.pending } ?: episodeGroupsForSeason(section).size
+
     private fun episodeGroupForResource(resource: JSONObject?): EpisodeGroup? {
         val id = resource?.optString("id")?.takeIf { it.isNotBlank() } ?: return null
         return seasonSections.asSequence()
             .flatMap { episodeGroupsForSeason(it).asSequence() }
             .firstOrNull { group -> group.resources.any { it.optString("id") == id } }
     }
-
-    private fun allEpisodeGroups(): List<EpisodeGroup> = seasonSections.flatMap(::episodeGroupsForSeason)
 
     private fun selectedSeasonSection(): SeasonSection =
         seasonSections.firstOrNull { it.key == activeSeasonKey }
@@ -1837,17 +1854,80 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun findResourceAt(index: Int): JSONObject? = resources.optJSONObject(index)
 
+    /** 前一集或后一集。相邻的季尚未加载时返回该季，两者都为空表示到头了。 */
+    private fun adjacentEpisode(offset: Int): Pair<EpisodeGroup?, SeasonSection?> {
+        val currentId = currentResource?.optString("id")
+        var index = seasonSections.indexOf(seasonSectionForResource(currentResource)).coerceAtLeast(0)
+        val section = seasonSections.getOrNull(index) ?: return null to null
+        val groups = episodeGroupsForSeason(section)
+        val current = groups.indexOfFirst { group -> group.resources.any { it.optString("id") == currentId } }.coerceAtLeast(0)
+        // 本季只有部分分集（例如仅有已下载的）时，先补全再判断相邻的一集。
+        if (section.pending && seasonLoads[section.key] != SeasonLoad.FAILED) return null to section
+        groups.getOrNull(current + offset)?.let { return it to null }
+        while (true) {
+            index += offset
+            val next = seasonSections.getOrNull(index) ?: return null to null
+            val candidates = episodeGroupsForSeason(next)
+            // 加载失败过的季若有已下载的分集，仍可继续播放。
+            if (next.pending && (candidates.isEmpty() || seasonLoads[next.key] != SeasonLoad.FAILED)) return null to next
+            (if (offset > 0) candidates.firstOrNull() else candidates.lastOrNull())?.let { return it to null }
+        }
+    }
+
     private fun switchEpisodeBy(offset: Int): Boolean {
         if (contentKind != "series") return false
-        val groups = allEpisodeGroups()
-        val currentId = currentResource?.optString("id")
-        val currentIndex = groups.indexOfFirst { group ->
-            group.resources.any { it.optString("id") == currentId }
-        }.takeIf { it >= 0 } ?: 0
-        val target = groups.getOrNull(currentIndex + offset) ?: return false
+        val (target, unloaded) = adjacentEpisode(offset)
+        if (unloaded != null) {
+            val fromId = currentResource?.optString("id")
+            loadSeason(unloaded) { loaded ->
+                when {
+                    currentResource?.optString("id") != fromId -> Unit
+                    loaded -> switchEpisodeBy(offset)
+                    else -> Toast.makeText(this, "${unloaded.title}加载失败，请重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
+        if (target == null) return false
         val resource = target.resources.firstOrNull(::hasLocalCopy) ?: target.resources.firstOrNull() ?: return false
         loadResource(resource, 0L, shouldPlay = true)
         return true
+    }
+
+    /** 同一季同时只请求一次，期间的其他操作等待同一结果。 */
+    private fun loadSeason(section: SeasonSection, onDone: (Boolean) -> Unit = {}) {
+        val season = section.season ?: return
+        seasonWaiters.getOrPut(section.key) { mutableListOf() } += onDone
+        if (seasonLoads[section.key] == SeasonLoad.LOADING) return
+        seasonLoads[section.key] = SeasonLoad.LOADING
+        lifecycleScope.launch {
+            val fresh = SeasonLoader.load(sessionId, season)
+            if (didFinish) return@launch
+            if (fresh != null) mergeSeason(fresh)
+            // 成功后该季不再是未加载状态。服务器上已删除的季会直接消失。
+            val loaded = fresh != null && seasonSections.none { it.key == section.key && it.pending }
+            if (loaded) seasonLoads -= section.key else seasonLoads[section.key] = SeasonLoad.FAILED
+            if (sidePanelOpen && activePanelKind == "episodes") showSourcePanel(activeSeasonKey)
+            rebuildPortraitEpisodeGrid()
+            seasonWaiters.remove(section.key).orEmpty().forEach { it(loaded) }
+        }
+    }
+
+    /** 只追加新取到的分集，正在播放的条目和已绑定的字幕保持不变。 */
+    private fun mergeSeason(fresh: JSONObject) {
+        val known = allResourceObjects().mapTo(HashSet()) { it.optString("id") }
+        val added = fresh.optJSONArray("resources") ?: return
+        val items = (0 until added.length()).mapNotNull(added::optJSONObject)
+        val merged = JSONArray()
+        // 按新会话的顺序排集，已有条目沿用原对象。
+        items.forEach { merged.put(if (it.optString("id") in known) findResource(it.optString("id")) else it) }
+        val present = items.mapTo(HashSet()) { it.optString("id") }
+        allResourceObjects().filter { it.optString("id") !in present }.forEach(merged::put)
+        session.put("resources", merged)
+        resources = merged
+        session.optJSONObject("movie")?.put("seasons", fresh.optJSONObject("movie")?.optJSONArray("seasons"))
+        rawSessionJson = session.toString()
+        seasonSections = buildSeasonSections()
     }
 
     // Restored from the July 15 read-back (session line 9197): this change
@@ -1878,17 +1958,14 @@ class PlayerActivity : AppCompatActivity() {
             rebuildPortraitMoviePanel()
             return
         }
-        val groups = allEpisodeGroups()
         val currentId = currentResource?.optString("id")
-        val groupIndex = groups.indexOfFirst { group ->
-            group.resources.any { it.optString("id") == currentId }
-        }.takeIf { it >= 0 } ?: 0
+        fun available(offset: Int) = adjacentEpisode(offset).let { (group, unloaded) -> group != null || unloaded != null }
         previousEpisodeButton?.apply {
-            isEnabled = groupIndex > 0
+            isEnabled = available(-1)
             alpha = if (isEnabled) 1f else 0.35f
         }
         nextEpisodeButton?.apply {
-            isEnabled = groupIndex < groups.size - 1
+            isEnabled = available(1)
             alpha = if (isEnabled) 1f else 0.35f
         }
         activeSeasonKey = seasonSectionForResource(currentResource)?.key ?: activeSeasonKey
@@ -1906,7 +1983,7 @@ class PlayerActivity : AppCompatActivity() {
         if (contentKind != "series") return
         val section = selectedSeasonSection()
         val groups = episodeGroupsForSeason(section)
-        portraitEpisodeSummary?.let { bindSeasonButton(it, section, groups.size, ::rebuildPortraitEpisodeGrid) }
+        portraitEpisodeSummary?.let { bindSeasonButton(it, section, episodeCount(section), ::rebuildPortraitEpisodeGrid) }
         bindEpisodeLayoutButton(findViewById(R.id.portrait_episode_layout), ::rebuildPortraitEpisodeGrid)
         fillEpisodes(grid, section, groups, ::rebuildPortraitEpisodeGrid) {
             activeSeasonKey = it.key
@@ -1989,13 +2066,25 @@ class PlayerActivity : AppCompatActivity() {
         repeat(EPISODE_COLUMNS) { add(Space(this), 1, 0, 0) }
         if (seasonMenuOpen && seasonSections.size > 1) {
             seasonSections.forEach { item ->
-                val line = episodeLine(item.title, "${episodeGroupsForSeason(item).size} 集", item.key == section.key, false) {
+                val line = episodeLine(item.title, "${episodeCount(item)} 集", item.key == section.key, false) {
                     seasonMenuOpen = false
                     onSeason(item)
                 }
                 add(line.apply { contentDescription = "切换到${item.title}" }, EPISODE_COLUMNS, ViewGroup.LayoutParams.WRAP_CONTENT, dp(3))
             }
             return
+        }
+        if (section.pending) {
+            // 只在用户看到这一季时加载，失败后由用户重试。
+            if (section.key !in seasonLoads) handler.post { loadSeason(section) }
+            val failed = seasonLoads[section.key] == SeasonLoad.FAILED
+            val line = episodeLine(if (failed) "加载失败，点按重试" else "正在加载分集…", null, false, false) {
+                if (failed) {
+                    loadSeason(section)
+                    refresh()
+                }
+            }
+            add(line, EPISODE_COLUMNS, ViewGroup.LayoutParams.WRAP_CONTENT, dp(3))
         }
         val ranges = episodeRanges(groups, ::number)
         if (ranges.isNotEmpty()) {
@@ -2390,7 +2479,7 @@ class PlayerActivity : AppCompatActivity() {
                     textSize = 14f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    bindSeasonButton(this, section, groups.size, refresh)
+                    bindSeasonButton(this, section, episodeCount(section), refresh)
                 },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(4) },
             )

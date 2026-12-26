@@ -130,8 +130,12 @@ pub struct PlayerState {
     pub pending_auto_next: bool,
     /// 当前选中的云转码画质 URL（仅夸克/UC 资源有意义）。HUD 清晰度菜单
     /// 按这个值判定哪一档高亮；切档时主循环更新它。None = 非云转码资源或
-    /// 尚未选档。启动时若 current_resource 有 qualities，填默认档 url。
+    /// 尚未选档（正在播原始文件）。
     pub current_quality_url: Option<String>,
+    /// 清晰度档位的获取状态，按资源 id 记。取到后档位写进 ResourceMeta.qualities。
+    pub quality_loads: std::collections::HashMap<String, LoadState>,
+    /// 未随启动数据送来的季的获取状态，按季号记。
+    pub season_loads: std::collections::HashMap<i32, LoadState>,
     /// 选集网格的当前分段页（每段 30 集，与 web 端一致）。集数多时网格按
     /// 1-30 / 31-60 ... 分段，这里记当前看的是第几段（0 基）。播放集变化时
     /// 主循环/UI 会把它对齐到当前集所在段。
@@ -255,7 +259,84 @@ pub struct PreviewSub {
     pub format: Option<String>,
 }
 
+/// 播放中按需获取的数据的状态。没有记录 = 还没请求过。
+#[derive(Debug, Clone)]
+pub enum LoadState {
+    Loading(std::time::Instant),
+    Failed(String),
+}
+
+impl LoadState {
+    /// 对端没有应答时不能永远停在加载中，超过这个时间按失败处理、允许重试。
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self, LoadState::Loading(since) if since.elapsed() < Self::TIMEOUT)
+    }
+
+    /// 失败文案；仍在加载时为 None。
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            LoadState::Failed(message) => Some(message),
+            LoadState::Loading(_) if !self.is_loading() => Some("请求超时"),
+            LoadState::Loading(_) => None,
+        }
+    }
+}
+
 impl PlayerState {
+    /// 需要为该资源获取清晰度时标记为加载中并返回 true；已取到或正在取时返回 false。
+    pub fn begin_quality_load(&mut self, resource_id: &str) -> bool {
+        let wanted = self.movie.as_ref().is_some_and(|m| {
+            m.resources.iter().any(|r| r.id == resource_id && r.cloud_transcode && r.qualities.is_empty())
+        });
+        if !wanted || self.quality_loads.get(resource_id).is_some_and(LoadState::is_loading) {
+            return false;
+        }
+        self.quality_loads.insert(resource_id.to_string(), LoadState::Loading(std::time::Instant::now()));
+        true
+    }
+
+    /// 结果按资源 id 落位：请求期间用户换了片源，也不会挂到别的资源上。
+    pub fn finish_quality_load(&mut self, ready: crate::native_player::qualities::QualitiesReady) {
+        match ready.result {
+            Ok(qualities) => {
+                self.quality_loads.remove(&ready.resource_id);
+                if let Some(r) = self.movie.as_mut()
+                    .and_then(|m| m.resources.iter_mut().find(|r| r.id == ready.resource_id))
+                {
+                    r.qualities = qualities;
+                }
+            }
+            Err(message) => {
+                self.quality_loads.insert(ready.resource_id, LoadState::Failed(message));
+            }
+        }
+    }
+
+    /// 需要向 webview 请求该季时标记为加载中并返回 true。
+    pub fn begin_season_load(&mut self, season: i32) -> bool {
+        let wanted = self.movie.as_ref()
+            .is_some_and(|m| m.seasons.iter().any(|s| s.season == season && !s.loaded));
+        if !wanted || self.season_loads.get(&season).is_some_and(LoadState::is_loading) {
+            return false;
+        }
+        self.season_loads.insert(season, LoadState::Loading(std::time::Instant::now()));
+        true
+    }
+
+    pub fn finish_season_load(&mut self, season: i32, data: Option<crate::native_player::meta::SeasonResources>) {
+        match (data, self.movie.as_mut()) {
+            (Some(data), Some(movie)) => {
+                self.season_loads.remove(&season);
+                movie.merge_season(season, data);
+            }
+            _ => {
+                self.season_loads.insert(season, LoadState::Failed("加载失败".into()));
+            }
+        }
+    }
+
     /// Look up the resource currently playing, if any.
     pub fn current_resource(&self) -> Option<&ResourceMeta> {
         let movie = self.movie.as_ref()?;
@@ -576,6 +657,8 @@ pub enum Action {
     /// 实际 loadfile 在 mod.rs 主循环处理——要读 state.time_pos 决定 start，
     /// apply() 拿不到 state，所以这里只是个信号，apply() 内 noop。
     SwitchQuality { url: String },
+    /// 获取某资源的清晰度档位：打开菜单时派发，失败后点重试也派发。
+    LoadQualities { resource_id: String },
     /// Toggle OS fullscreen on the Win32 window. The frame loop owns
     /// `PlayerWindow`, so it gets to do the SetWindowPlacement dance.
     ToggleFullscreen,
@@ -782,6 +865,7 @@ impl Action {
                 // 切清晰度要读 state.time_pos 决定 start=<pos>，apply 拿不到
                 // state；实际 loadfile 在 mod.rs 主循环处理。这里 noop。
                 Action::SwitchQuality { .. } => {}
+                Action::LoadQualities { .. } => {}
                 // 在线字幕相关：所有动作都在 mod.rs 主循环里处理（开/关面板、
                 // 触发 worker 线程、拼装临时文件路径等）。这里全 noop。
                 Action::OpenSubtitleSearch

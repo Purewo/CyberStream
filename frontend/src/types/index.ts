@@ -447,6 +447,8 @@ export interface Notification {
 export interface PlayOptions {
   startTime?: number;
   resourceId?: string;
+  /** 目标资源所在季，已知时播放启动只取该季。 */
+  season?: number;
 }
 
 export interface SeasonMetadata {
@@ -581,6 +583,7 @@ export interface StorageSourceActions {
   can_preview: boolean;
   can_scan: boolean;
   can_stream: boolean;
+  can_refresh?: boolean;
 }
 
 export interface StorageSourceHealth {
@@ -610,8 +613,25 @@ export interface Library {
   is_enabled: boolean;
   sort_order: number;
   settings: any;
+  owner_user_id?: number | null;
+  owner_username?: string | null;
+  is_owner?: boolean;
+  is_shared?: boolean;
+  can_manage?: boolean;
+  shared_by_username?: string | null;
+  share_count?: number;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface LibraryShareItem {
+  id?: number;
+  library_id?: number;
+  user_id: number;
+  username: string;
+  display_name?: string | null;
+  permission?: string;
+  created_at?: string | null;
 }
 
 export interface LibrarySourceBinding {
@@ -634,8 +654,12 @@ export interface StorageSource {
   root_path?: string;
   status?: string;
   display_name?: string;
+  owner_user_id?: number | null;
+  owner_username?: string | null;
+  is_owner?: boolean;
+  can_manage?: boolean;
   is_supported?: boolean;
-  capabilities?: StorageProviderCapabilities;
+  capabilities?: StorageProviderCapabilities & { direct_stream?: boolean; vfs_mount?: boolean };
   config?: any;
   actions?: StorageSourceActions;
   health?: StorageSourceHealth;

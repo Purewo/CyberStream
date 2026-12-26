@@ -112,6 +112,7 @@ class HistoryRoutesTests(unittest.TestCase):
         record_heartbeat.assert_called_once_with(
             resource.id,
             session_id="playback_01",
+            owner_user_id=None,
             inactive_timeout_seconds=180,
         )
 

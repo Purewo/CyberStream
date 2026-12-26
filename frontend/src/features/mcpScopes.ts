@@ -1,4 +1,4 @@
-import type { McpPersonalStatus, McpScopeKey, McpTokenMeta } from '../api/mcp';
+import type { McpPersonalStatus, McpScopeKey, McpScopeValue, McpTokenMeta } from '../api/mcp';
 
 export type McpScopeSectionId = 'personal' | 'vault' | 'admin';
 
@@ -11,6 +11,7 @@ export interface McpScopeDefinition {
   adminOnly: boolean;
   requiresVaultUnlock: boolean;
   sensitiveTag?: string;
+  toolNames?: readonly string[];
 }
 
 export const MCP_SCOPE_DEFINITIONS: readonly McpScopeDefinition[] = [
@@ -49,6 +50,17 @@ export const MCP_SCOPE_DEFINITIONS: readonly McpScopeDefinition[] = [
     defaultChecked: false,
     adminOnly: false,
     requiresVaultUnlock: false,
+    toolNames: ['resources_delete'],
+  },
+  {
+    key: 'resource_path_migrate',
+    label: '资源路径迁移',
+    description: '允许调用单条与批量前缀路径迁移工具调整资源位置，逐资源校验存储源与目录管理权（默认不授予）。',
+    section: 'personal',
+    defaultChecked: false,
+    adminOnly: false,
+    requiresVaultUnlock: false,
+    toolNames: ['resources_path_migrate', 'resources_path_prefix_migrate'],
   },
   {
     key: 'private_favorites',
@@ -89,12 +101,56 @@ const SCOPE_ORDER = new Map<string, number>(
   MCP_SCOPE_DEFINITIONS.map((def, idx) => [def.key, idx]),
 );
 
+export function isKnownScopeKey(scope: string): scope is McpScopeKey {
+  return SCOPE_DEF_MAP.has(scope);
+}
+
 export function getScopeLabel(scope: string): string {
   return SCOPE_DEF_MAP.get(scope)?.label ?? scope;
 }
 
 export function supportsScopedMcpTokens(status: Pick<McpPersonalStatus, 'scope_version'> | null | undefined): boolean {
   return status?.scope_version === 1;
+}
+
+export function supportsTokenScopeEdit(
+  status: Pick<McpPersonalStatus, 'token_scope_edit_supported' | 'token'> | null | undefined,
+): boolean {
+  return status?.token_scope_edit_supported === true && !!status?.token;
+}
+
+export function getScopeEditBlockedReason(
+  status: McpPersonalStatus | null,
+  isAdmin: boolean,
+): string | null {
+  if (!status || !status.token) {
+    return '当前尚未签发个人 MCP 密钥';
+  }
+  if (status.token_scope_edit_supported !== true) {
+    return '当前服务端版本不支持原密钥原地修改权限。';
+  }
+  if (!status.global_enabled && !status.allow_user_self_service) {
+    return isAdmin
+      ? '全站 MCP 总开关与用户自助策略当前均已关闭，开启后可修改原密钥权限。'
+      : '管理员当前已关闭全站 MCP 服务与自助策略，暂无法修改密钥权限。';
+  }
+  if (!status.global_enabled) {
+    return isAdmin
+      ? '全站 MCP 总开关当前已关闭，开启后可修改原密钥权限。'
+      : '管理员当前已关闭全站 MCP 服务，暂无法修改密钥权限。';
+  }
+  if (!status.allow_user_self_service) {
+    return isAdmin
+      ? '「允许用户自助生成」策略当前已关闭，开启后可修改原密钥权限。'
+      : '管理员当前已关闭个人 MCP 自助策略，暂无法修改密钥权限。';
+  }
+  return null;
+}
+
+export function isScopeEditConflictError(
+  res: { status?: number; code?: number } | null | undefined,
+): boolean {
+  return res?.code === 40983;
 }
 
 export function getAvailableScopeSet(
@@ -104,46 +160,86 @@ export function getAvailableScopeSet(
   return new Set(list.filter((s): s is McpScopeKey => SCOPE_DEF_MAP.has(s)));
 }
 
-export function getDefaultSelectedScopes(availableScopes: Iterable<McpScopeKey>): McpScopeKey[] {
+export function getRawAvailableScopeSet(
+  availableScopes: Iterable<string> | null | undefined,
+): Set<string> {
+  const result = new Set<string>();
+  if (!availableScopes) return result;
+  for (const s of availableScopes) {
+    if (typeof s === 'string' && s.trim()) {
+      result.add(s);
+    }
+  }
+  return result;
+}
+
+export function getUnrecognizedScopes(
+  scopes: Iterable<string> | null | undefined,
+): string[] {
+  if (!scopes) return [];
+  const seen = new Set<string>();
+  for (const s of scopes) {
+    if (typeof s === 'string' && s.trim() && !SCOPE_DEF_MAP.has(s)) {
+      seen.add(s);
+    }
+  }
+  return Array.from(seen);
+}
+
+export function getDefaultSelectedScopes(availableScopes: Iterable<string>): McpScopeKey[] {
   const available = new Set(availableScopes);
   return MCP_SCOPE_DEFINITIONS
     .filter((def) => def.defaultChecked && available.has(def.key))
     .map((def) => def.key);
 }
 
+export interface NormalizeScopesOptions {
+  /** 原地编辑已有密钥时，若原密钥已授私密收藏权限，保留该授权无需再次解锁保险库 */
+  preserveExistingPrivateFavorites?: boolean;
+}
+
 export function normalizeSelectedScopes(
-  selected: Iterable<McpScopeKey>,
-  availableScopes: Iterable<McpScopeKey>,
+  selected: Iterable<McpScopeValue>,
+  availableScopes: Iterable<string>,
   vaultUnlocked: boolean,
-): McpScopeKey[] {
+  options?: NormalizeScopesOptions,
+): McpScopeValue[] {
   const available = new Set(availableScopes);
-  const deduped = new Set<McpScopeKey>();
+  const canKeepPrivateFavorites = vaultUnlocked || !!options?.preserveExistingPrivateFavorites;
+  const deduped = new Set<McpScopeValue>();
   for (const key of selected) {
     if (!available.has(key)) continue;
-    if (key === 'private_favorites' && !vaultUnlocked) continue;
+    if (key === 'private_favorites' && !canKeepPrivateFavorites) continue;
     deduped.add(key);
   }
-  return Array.from(deduped).sort(
-    (a, b) => (SCOPE_ORDER.get(a) ?? 99) - (SCOPE_ORDER.get(b) ?? 99),
-  );
+  return Array.from(deduped).sort((a, b) => {
+    const orderA = SCOPE_ORDER.get(a);
+    const orderB = SCOPE_ORDER.get(b);
+    if (orderA !== undefined && orderB !== undefined) return orderA - orderB;
+    if (orderA !== undefined) return -1;
+    if (orderB !== undefined) return 1;
+    return 0;
+  });
 }
 
 export function toggleScopeSelection(
-  current: McpScopeKey[],
-  target: McpScopeKey,
-  availableScopes: Iterable<McpScopeKey>,
+  current: McpScopeValue[],
+  target: McpScopeValue,
+  availableScopes: Iterable<string>,
   vaultUnlocked: boolean,
-): McpScopeKey[] {
+  options?: NormalizeScopesOptions,
+): McpScopeValue[] {
   const next = new Set(current);
+  const canSelectPrivateFavorites = vaultUnlocked || !!options?.preserveExistingPrivateFavorites;
   if (next.has(target)) {
     next.delete(target);
   } else {
-    if (target === 'private_favorites' && !vaultUnlocked) {
-      return normalizeSelectedScopes(current, availableScopes, vaultUnlocked);
+    if (target === 'private_favorites' && !canSelectPrivateFavorites) {
+      return normalizeSelectedScopes(current, availableScopes, vaultUnlocked, options);
     }
     next.add(target);
   }
-  return normalizeSelectedScopes(next, availableScopes, vaultUnlocked);
+  return normalizeSelectedScopes(next, availableScopes, vaultUnlocked, options);
 }
 
 export interface AdminEnablePatch {
@@ -245,9 +341,9 @@ export type EnableAndIssueOutcome<TAdmin, TIssue> =
 
 export async function executeAdminEnableAndIssue<TAdmin, TIssue>(params: {
   patch: AdminEnablePatch;
-  scopes: McpScopeKey[];
+  scopes: McpScopeValue[];
   updateAdminConfig: (patch: AdminEnablePatch) => Promise<EnableAndIssueApiResult<TAdmin>>;
-  issueOrRotateToken: (options: { scopes: McpScopeKey[] }) => Promise<EnableAndIssueApiResult<TIssue>>;
+  issueOrRotateToken: (options: { scopes: McpScopeValue[] }) => Promise<EnableAndIssueApiResult<TIssue>>;
 }): Promise<EnableAndIssueOutcome<TAdmin, TIssue>> {
   const cfgRes = await params.updateAdminConfig(params.patch);
   if (!cfgRes.ok || !cfgRes.data) {
@@ -266,6 +362,49 @@ export async function executeAdminEnableAndIssue<TAdmin, TIssue>(params: {
     ok: true,
     adminConfig: cfgRes.data,
     issueResult: issueRes.data,
+  };
+}
+
+export interface TokenScopeEditDraft {
+  revision: string;
+  availableScopes: string[];
+  baselineScopes: string[];
+  selectedScopes: McpScopeValue[];
+  preserveExistingPrivateFavorites: boolean;
+  unrecognizedScopes: string[];
+}
+
+export function buildScopeEditDraft(
+  state: { scopes: string[]; available_scopes: string[]; revision: string },
+  vaultUnlocked: boolean,
+): TokenScopeEditDraft {
+  const available = getRawAvailableScopeSet(state.available_scopes);
+  const preserveExistingPrivateFavorites = state.scopes.includes('private_favorites');
+  const selectedScopes = normalizeSelectedScopes(state.scopes, available, vaultUnlocked, {
+    preserveExistingPrivateFavorites,
+  });
+  return {
+    revision: state.revision,
+    availableScopes: Array.from(available),
+    baselineScopes: [...state.scopes],
+    selectedScopes,
+    preserveExistingPrivateFavorites,
+    unrecognizedScopes: getUnrecognizedScopes(selectedScopes),
+  };
+}
+
+export function buildScopeEditPayload(
+  draft: Pick<
+    TokenScopeEditDraft,
+    'selectedScopes' | 'availableScopes' | 'preserveExistingPrivateFavorites' | 'revision'
+  >,
+  vaultUnlocked: boolean,
+): { scopes: McpScopeValue[]; revision: string } {
+  return {
+    scopes: normalizeSelectedScopes(draft.selectedScopes, draft.availableScopes, vaultUnlocked, {
+      preserveExistingPrivateFavorites: draft.preserveExistingPrivateFavorites,
+    }),
+    revision: draft.revision,
   };
 }
 
@@ -353,6 +492,6 @@ export function getTokenCopyState(status: McpPersonalStatus | null): McpTokenCop
     capability: 'unrecoverable_legacy',
     canFetchCopy: false,
     notice:
-      '此密钥仅存摘要无法取回明文；原连接仍可继续使用。如需长期可重复复制，请主动点击「修改权限并重新生成」（重新签发将使原连接失效）。',
+      '此密钥仅存摘要无法取回明文；原连接仍可继续使用。如需调整权限且保留原密钥，请使用「修改权限」；如需长期可重复复制，可主动点击「重新生成密钥」（重新签发将使原连接失效）。',
   };
 }

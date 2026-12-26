@@ -4748,6 +4748,15 @@
         "summary": "上报播放进度",
         "description": "上报播放进度心跳。使用独立音频实时转码时，该接口也是后端 watchdog 的保活信号；超过音频转码响应头 X-Cyber-History-Timeout 指定时间未提交对应 resource_id 的进度时，后端会停止转码。",
         "operationId": "reportProgress",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": false,
+            "description": "Personal playback ticket. When supplied, only the ticket owner's history can be updated for an accessible resource.",
+            "schema": { "type": "string" }
+          }
+        ],
         "tags": [
           "User"
         ],
@@ -17428,6 +17437,7 @@
           "default_scope": {
             "type": "string",
             "enum": [
+              "no_libraries",
               "all_libraries",
               "allow_libraries",
               "disabled_user"

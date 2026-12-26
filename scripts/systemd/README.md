@@ -6,8 +6,7 @@ accounts, change credentials or initialize new databases.
 
 Render `@USER@`, `@GROUP@` and `@HOME@` from the backend service's runtime user
 before installing the `.service.in` files as `.service` files in
-`/etc/systemd/system/`. The current deployment uses `pureworld`, `pureworld`
-and `/home/pureworld`.
+`/etc/systemd/system/`.
 
 Install `../wait_managed_storage.py` at
 `/usr/local/lib/cyberstream/wait_managed_storage.py`, readable by the runtime

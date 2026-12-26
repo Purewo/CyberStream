@@ -113,7 +113,7 @@ class CyberApi(
 
     suspend fun libraries(): ApiResult<List<Library>> = call("GET", "/v1/libraries").arrayData().map(Parsers::libraries)
 
-    // ---- 专辑管理，仅管理员可用
+    // ---- 专辑和资源库管理。普通账号只能操作自己的，由后端校验归属
     suspend fun createLibrary(name: String, description: String): ApiResult<Library> {
         // slug 必须唯一。加随机后缀，避免与改过名的专辑冲突。
         val slug = name.trim().lowercase().replace(Regex("\\s+"), "-") + "-" + UUID.randomUUID().toString().take(6)
@@ -211,8 +211,38 @@ class CyberApi(
         return call("GET", "/v1/movies/${segment(movieId)}").objectData().map { Parsers.movie(it, urls) }
     }
 
-    suspend fun resources(movieId: String): ApiResult<ResourceCatalog> =
-        call("GET", "/v1/movies/${segment(movieId)}/resources").objectData().map(Parsers::catalog)
+    /**
+     * [season] 大于 0 时只取这一季和未分季的内容，其他季仅有编号。
+     * 后端不接受第 0 季，特别篇仍取全部。
+     */
+    suspend fun resources(movieId: String, season: Int? = null): ApiResult<ResourceCatalog> {
+        val path = "/v1/movies/${segment(movieId)}/resources"
+        val wanted = season?.takeIf { it > 0 }
+        val result = call("GET", path, query = listOf("season" to wanted?.toString()))
+        val usable = if (wanted != null && result is ApiResult.Fail && result.status == 400) call("GET", path) else result
+        return usable.objectData().map(Parsers::catalog)
+    }
+
+    /**
+     * 取打开影片所需的一季：[resourceId] 所在季优先，其次是 [season]，最后是默认季。
+     * 不知道季号时先试第 1 季，电影的资源未分季，一次即可取全。
+     */
+    suspend fun seasonCatalog(movieId: String, season: Int?, resourceId: String? = null): ApiResult<ResourceCatalog> {
+        var catalog = when (val first = resources(movieId, season ?: 1)) {
+            is ApiResult.Ok -> first.data
+            is ApiResult.Fail -> return first
+        }
+        // 通常最多补取一次。取到的季可能没有可播放内容，此时再看下一个默认季。
+        repeat(catalog.seasons.size) {
+            val group = catalog.seasonOf(resourceId) ?: catalog.defaultSeason(season).takeIf { catalog.resource(resourceId) == null }
+            if (group == null || group.loaded) return ApiResult.Ok(catalog)
+            when (val next = resources(movieId, group.season)) {
+                is ApiResult.Ok -> catalog = catalog.merge(next.data)
+                is ApiResult.Fail -> return next
+            }
+        }
+        return ApiResult.Ok(catalog)
+    }
 
     suspend fun related(movieId: String, series: Boolean): ApiResult<List<Movie>> {
         val urls = urls

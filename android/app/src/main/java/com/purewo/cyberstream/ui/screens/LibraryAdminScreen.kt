@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.purewo.cyberstream.AppContainer
 import com.purewo.cyberstream.data.ApiResult
+import com.purewo.cyberstream.data.AuthStatus
 import com.purewo.cyberstream.data.Library
 import com.purewo.cyberstream.data.LibraryBinding
 import com.purewo.cyberstream.data.LibraryConfig
@@ -58,7 +59,7 @@ import com.purewo.cyberstream.data.describeLibrary
 import com.purewo.cyberstream.ui.CyberActions
 import com.purewo.cyberstream.ui.GhostButton
 import com.purewo.cyberstream.ui.LoadingBox
-import com.purewo.cyberstream.ui.LocalContainer
+import com.purewo.cyberstream.ui.LocalAuth
 import com.purewo.cyberstream.ui.MessageBox
 import com.purewo.cyberstream.ui.PageHeader
 import com.purewo.cyberstream.ui.PagePadding
@@ -395,7 +396,7 @@ fun FolderPickerScreen(actions: CyberActions, libraryId: String) {
                     state.error != null ->
                         item { MessageBox("加载失败", detail = state.error, action = "重试", onAction = viewModel::loadSources) }
                     state.sources.isEmpty() ->
-                        item { MessageBox("还没有资源库", detail = "先添加网盘或 NAS。", action = "添加资源库", onAction = { actions.addStorage() }) }
+                        item { MessageBox("还没有资源库", detail = if (LocalAuth.current.canManage) "先添加网盘或 NAS。" else "先添加自己的网盘。", action = "添加资源库", onAction = { actions.addStorage() }) }
                     else -> items(state.sources, key = { it.id }) {
                         ListRow(it.name, it.type, { viewModel.open(it) }) {
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(24.dp), tint = skin.textMuted)
@@ -424,7 +425,9 @@ data class AddToLibraryState(
     val done: Boolean = false,
 )
 
-class AddToLibraryViewModel(private val container: AppContainer, private val movie: Movie) : ViewModel() {
+class AddToLibraryViewModel(
+    private val container: AppContainer, private val movie: Movie, private val auth: AuthStatus,
+) : ViewModel() {
     private val mutableState = MutableStateFlow(AddToLibraryState())
     val state = mutableState.asStateFlow()
 
@@ -432,7 +435,7 @@ class AddToLibraryViewModel(private val container: AppContainer, private val mov
         mutableState.value = AddToLibraryState()
         viewModelScope.launch {
             mutableState.value = when (val result = container.api.libraries()) {
-                is ApiResult.Ok -> AddToLibraryState(result.data.filterNot { it.isVirtual }, loading = false)
+                is ApiResult.Ok -> AddToLibraryState(result.data.filter(auth::canManage), loading = false)
                 is ApiResult.Fail -> AddToLibraryState(loading = false, error = result.describeLibrary("专辑加载失败"))
             }
         }
@@ -456,8 +459,8 @@ class AddToLibraryViewModel(private val container: AppContainer, private val mov
 
 @Composable
 fun AddToLibraryDialog(movie: Movie, onDismiss: () -> Unit) {
-    val container = LocalContainer.current
-    val viewModel = containerViewModel { AddToLibraryViewModel(container, movie) }
+    val auth = LocalAuth.current
+    val viewModel = containerViewModel { AddToLibraryViewModel(it, movie, auth) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { viewModel.load() }
     LaunchedEffect(state.done) { if (state.done) onDismiss() }
@@ -468,7 +471,7 @@ fun AddToLibraryDialog(movie: Movie, onDismiss: () -> Unit) {
             Column {
                 state.error?.let { Text(it, Modifier.padding(bottom = 8.dp), color = skin.danger, fontSize = 13.sp) }
                 if (state.loading) LoadingBox()
-                else if (state.libraries.isEmpty() && state.error == null) Text("还没有专辑，请先在“专辑”页新建。")
+                else if (state.libraries.isEmpty() && state.error == null) Text("还没有可以管理的专辑，请先在“专辑”页新建。")
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(state.libraries, key = { it.id }) { library ->
                         Row(

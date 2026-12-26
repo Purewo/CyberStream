@@ -336,7 +336,13 @@ def _serialize_config(setting):
 
 @homepage_bp.route('/homepage', methods=['GET'])
 def get_homepage():
-    setting = _get_or_create_homepage_setting()
+    # Global custom sections, including their names, belong to the administrator.
+    if hasattr(request, "catalog_movie_ids"):
+        if not request.catalog_movie_ids:
+            return api_response(data={"hero": {"mode": None, "movie": None}, "sections": []})
+        setting = HomepageSetting(hero_movie_id=None, sections=_default_sections())
+    else:
+        setting = _get_or_create_homepage_setting()
     sections = _get_enabled_sections(setting)
     animation_section_enabled = any(section["genre"] == "动画" for section in sections)
 
@@ -363,6 +369,8 @@ def get_homepage():
         "mode": hero_mode,
         "movie": hero_movie.to_detail_dict(user_history=history_map.get(hero_movie.id)) if hero_movie else None,
     }
+    from backend.app.api.helpers import movie_card_inputs
+    cards = movie_card_inputs([m for _, items in section_results for m in items])
     sections_payload = []
     for section, movies in section_results:
         sections_payload.append({
@@ -372,7 +380,7 @@ def get_homepage():
             "mode": section["mode"],
             "limit": section["limit"],
             "items": [
-                movie.to_simple_dict(user_history=history_map.get(movie.id), include_season_cards=False)
+                movie.to_simple_dict(user_history=history_map.get(movie.id), include_season_cards=False, **cards[movie.id])
                 for movie in movies
             ],
         })

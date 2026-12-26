@@ -24,27 +24,35 @@ import {
   deriveMcpEndpointUrl,
   formatMcpError,
   getAccessibleMcpTools,
+  getMcpToolGrantStatus,
   MCP_TOOL_ACCESS_META,
   MCP_TOOL_CATEGORIES,
   mcpService,
   type McpAdminConfig,
   type McpAdminUserEntry,
   type McpPersonalStatus,
-  type McpScopeKey,
+  type McpScopeValue,
   type McpToolCategoryId,
 } from '../api/mcp';
 import {
   buildAdminEnableImpactSummary,
+  buildScopeEditDraft,
+  buildScopeEditPayload,
   executeAdminEnableAndIssue,
   getAvailableScopeSet,
   getDefaultSelectedScopes,
   getIssueBlockedReason,
+  getRawAvailableScopeSet,
   getRequiredAdminPolicyPatch,
+  getScopeEditBlockedReason,
   getTokenCopyState,
+  getUnrecognizedScopes,
+  isScopeEditConflictError,
   MCP_SCOPE_DEFINITIONS,
   normalizeSelectedScopes,
   resolveGrantedScopeLabels,
   supportsScopedMcpTokens,
+  supportsTokenScopeEdit,
   toggleScopeSelection,
   type McpScopeDefinition,
 } from './mcpScopes';
@@ -154,11 +162,19 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const [copyingKey, setCopyingKey] = useState<'token' | 'config' | null>(null);
   const mountedRef = useRef(true);
   const copyReqIdRef = useRef(0);
+  const scopeReqIdRef = useRef(0);
   const activeSessionKeyRef = useRef('');
-  const [selectedScopes, setSelectedScopes] = useState<McpScopeKey[]>(['catalog_read', 'history_sync']);
+  const [selectedScopes, setSelectedScopes] = useState<McpScopeValue[]>(['catalog_read', 'history_sync']);
   const [scopesInitialized, setScopesInitialized] = useState(false);
-  const [isReconfiguring, setIsReconfiguring] = useState(false);
+  const [panelMode, setPanelMode] = useState<'overview' | 'edit_scopes' | 'rotate'>('overview');
+  const [loadingScopesEdit, setLoadingScopesEdit] = useState(false);
+  const [savingScopesEdit, setSavingScopesEdit] = useState(false);
+  const [editRevision, setEditRevision] = useState<string | null>(null);
+  const [editAvailableScopes, setEditAvailableScopes] = useState<string[]>([]);
+  const [editPreserveExistingFavorites, setEditPreserveExistingFavorites] = useState(false);
+  const [editConflictMessage, setEditConflictMessage] = useState<string | null>(null);
   const [confirmRevokeOpen, setConfirmRevokeOpen] = useState(false);
+  const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
   const [confirmEnableIssueOpen, setConfirmEnableIssueOpen] = useState(false);
   const [confirmAdminRevokeUserId, setConfirmAdminRevokeUserId] = useState<number | null>(null);
 
@@ -192,12 +208,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
 
   activeSessionKeyRef.current = `${accountScopeKey}|${tokenIdentityKey}`;
 
-  // 离开页面时立即清理内存中的明文密钥并作废在途异步复制请求
+  // 离开页面时立即清理内存中的明文密钥并作废在途异步请求
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       copyReqIdRef.current += 1;
+      scopeReqIdRef.current += 1;
       setOneTimeToken(null);
       setManualCopy(null);
     };
@@ -206,13 +223,21 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   // 账号切换时立即清理旧账号内存明文与界面状态，防止异步串号
   useEffect(() => {
     copyReqIdRef.current += 1;
+    scopeReqIdRef.current += 1;
     setOneTimeToken(null);
     setManualCopy(null);
     setCopiedKey(null);
     setCopyingKey(null);
     setConfirmRevokeOpen(false);
+    setConfirmRotateOpen(false);
     setConfirmEnableIssueOpen(false);
-    setIsReconfiguring(false);
+    setPanelMode('overview');
+    setLoadingScopesEdit(false);
+    setSavingScopesEdit(false);
+    setEditRevision(null);
+    setEditAvailableScopes([]);
+    setEditPreserveExistingFavorites(false);
+    setEditConflictMessage(null);
     setScopesInitialized(false);
   }, [accountScopeKey]);
 
@@ -245,9 +270,24 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     [personalStatus],
   );
 
+  const canEditTokenScopes = useMemo(
+    () => supportsTokenScopeEdit(personalStatus),
+    [personalStatus],
+  );
+
+  const scopeEditBlockedReason = useMemo(
+    () => getScopeEditBlockedReason(personalStatus, isAdmin),
+    [personalStatus, isAdmin],
+  );
+
   const availableScopeSet = useMemo(
     () => getAvailableScopeSet(personalStatus),
     [personalStatus],
+  );
+
+  const editAvailableScopeSet = useMemo(
+    () => getRawAvailableScopeSet(editAvailableScopes),
+    [editAvailableScopes],
   );
 
   // 同步默认勾选与可用范围 / 保险库解锁态
@@ -259,8 +299,24 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       setScopesInitialized(true);
       return;
     }
+    if (panelMode === 'edit_scopes') {
+      setSelectedScopes((prev) =>
+        normalizeSelectedScopes(prev, editAvailableScopeSet, vaultUnlocked, {
+          preserveExistingPrivateFavorites: editPreserveExistingFavorites,
+        }),
+      );
+      return;
+    }
     setSelectedScopes((prev) => normalizeSelectedScopes(prev, availableScopeSet, vaultUnlocked));
-  }, [personalStatus, availableScopeSet, vaultUnlocked, scopesInitialized]);
+  }, [
+    personalStatus,
+    availableScopeSet,
+    editAvailableScopeSet,
+    editPreserveExistingFavorites,
+    panelMode,
+    vaultUnlocked,
+    scopesInitialized,
+  ]);
 
   const loadAll = useCallback(
     async (silent = false) => {
@@ -428,8 +484,11 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       const { bearer_token, client_config: _ignored, ...statusPart } = res.data;
       setPersonalStatus(statusPart);
       setOneTimeToken(bearer_token);
-      setIsReconfiguring(false);
+      setPanelMode('overview');
+      setEditRevision(null);
+      setEditConflictMessage(null);
       setConfirmRevokeOpen(false);
+      setConfirmRotateOpen(false);
       setConfirmEnableIssueOpen(false);
       toast.success(
         isRotate
@@ -487,8 +546,11 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       const { bearer_token, client_config: _ignored, ...statusPart } = outcome.issueResult;
       setPersonalStatus(statusPart);
       setOneTimeToken(bearer_token);
-      setIsReconfiguring(false);
+      setPanelMode('overview');
+      setEditRevision(null);
+      setEditConflictMessage(null);
       setConfirmRevokeOpen(false);
+      setConfirmRotateOpen(false);
       setConfirmEnableIssueOpen(false);
       toast.success(
         isRotate
@@ -519,7 +581,10 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       setPersonalStatus(res.data);
       setOneTimeToken(null);
       setConfirmRevokeOpen(false);
-      setIsReconfiguring(false);
+      setConfirmRotateOpen(false);
+      setPanelMode('overview');
+      setEditRevision(null);
+      setEditConflictMessage(null);
       setSelectedScopes(getDefaultSelectedScopes(getAvailableScopeSet(res.data)));
       toast.success('已撤销个人 MCP 密钥');
       if (isAdmin && isMultiUser) {
@@ -611,7 +676,129 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     }
   };
 
-  const handleEnterReconfigure = () => {
+  // ── 原密钥原地修改权限：进入编辑或冲突后刷新最新权限（不换密钥、不取回明文） ──
+  const handleLoadScopesForEdit = async (isRefresh = false) => {
+    if (loadingScopesEdit || savingScopesEdit || !personalStatus) return;
+    if (!supportsTokenScopeEdit(personalStatus)) {
+      toast.error('当前服务端版本不支持原密钥原地修改权限');
+      return;
+    }
+    const blocked = getScopeEditBlockedReason(personalStatus, isAdmin);
+    if (blocked) {
+      toast.error(blocked);
+      return;
+    }
+
+    const reqId = ++scopeReqIdRef.current;
+    const expectedSession = activeSessionKeyRef.current;
+    setLoadingScopesEdit(true);
+    try {
+      const res = await mcpService.getPersonalTokenScopes();
+      if (
+        !mountedRef.current ||
+        reqId !== scopeReqIdRef.current ||
+        activeSessionKeyRef.current !== expectedSession
+      ) {
+        return;
+      }
+      if (!res.ok || !res.data) {
+        toast.error(formatMcpError(res, '读取密钥权限失败'));
+        if (res.code === 40481) {
+          setPanelMode('overview');
+          setEditRevision(null);
+          setEditConflictMessage(null);
+        }
+        await loadAll(true);
+        return;
+      }
+
+      const draft = buildScopeEditDraft(res.data, vaultUnlocked);
+      setPersonalStatus(res.data.personal_status);
+      setEditRevision(draft.revision);
+      setEditAvailableScopes(draft.availableScopes);
+      setEditPreserveExistingFavorites(draft.preserveExistingPrivateFavorites);
+      setSelectedScopes(draft.selectedScopes);
+      setEditConflictMessage(null);
+      setConfirmRevokeOpen(false);
+      setConfirmRotateOpen(false);
+      setConfirmEnableIssueOpen(false);
+      setPanelMode('edit_scopes');
+      if (isRefresh) {
+        toast.success('已刷新最新密钥权限，请确认勾选后再保存');
+      }
+    } finally {
+      if (mountedRef.current && reqId === scopeReqIdRef.current) {
+        setLoadingScopesEdit(false);
+      }
+    }
+  };
+
+  // ── 原密钥原地保存权限（只调用 PATCH /v1/mcp/me/token/scopes，绝不轮换或暴露密钥） ──
+  const handleSaveScopesEdit = async () => {
+    if (savingScopesEdit || loadingScopesEdit || !editRevision || editConflictMessage) return;
+
+    const payload = buildScopeEditPayload(
+      {
+        selectedScopes,
+        availableScopes: editAvailableScopes,
+        preserveExistingPrivateFavorites: editPreserveExistingFavorites,
+        revision: editRevision,
+      },
+      vaultUnlocked,
+    );
+
+    const reqId = ++scopeReqIdRef.current;
+    const expectedSession = activeSessionKeyRef.current;
+    setSavingScopesEdit(true);
+    try {
+      const res = await mcpService.updatePersonalTokenScopes(payload);
+      if (
+        !mountedRef.current ||
+        reqId !== scopeReqIdRef.current ||
+        activeSessionKeyRef.current !== expectedSession
+      ) {
+        return;
+      }
+      if (!res.ok || !res.data) {
+        if (isScopeEditConflictError(res)) {
+          const msg = formatMcpError(res);
+          setEditConflictMessage(msg);
+          toast.error(msg);
+          return;
+        }
+        toast.error(formatMcpError(res, '保存密钥权限失败'));
+        if (res.code === 40481) {
+          setPanelMode('overview');
+          setEditRevision(null);
+          setEditConflictMessage(null);
+          await loadAll(true);
+        } else if (res.code === 40310 || res.code === 40380 || res.code === 40381) {
+          await loadAll(true);
+        }
+        return;
+      }
+
+      setPersonalStatus(res.data.personal_status);
+      setEditRevision(res.data.revision);
+      setEditAvailableScopes(res.data.available_scopes);
+      setEditPreserveExistingFavorites(res.data.scopes.includes('private_favorites'));
+      setEditConflictMessage(null);
+      setPanelMode('overview');
+      toast.success('已保存密钥权限（原密钥保持不变，现有连接无需更换密钥）');
+      if (isAdmin && isMultiUser) {
+        const usersRes = await mcpService.listAdminUsers();
+        if (usersRes.ok && usersRes.data) {
+          setAdminUsers(usersRes.data.items || []);
+        }
+      }
+    } finally {
+      if (mountedRef.current && reqId === scopeReqIdRef.current) {
+        setSavingScopesEdit(false);
+      }
+    }
+  };
+
+  const handleEnterRotate = () => {
     if (!personalStatus) return;
     const currentGranted = personalStatus.token?.scopes ?? [];
     const nextScopes =
@@ -620,7 +807,10 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         : getDefaultSelectedScopes(availableScopeSet);
     setSelectedScopes(nextScopes);
     setConfirmRevokeOpen(false);
-    setIsReconfiguring(true);
+    setConfirmRotateOpen(false);
+    setConfirmEnableIssueOpen(false);
+    setEditConflictMessage(null);
+    setPanelMode('rotate');
   };
 
   const endpointUrl = useMemo(
@@ -644,14 +834,19 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     [personalStatus, isAdmin],
   );
 
+  const hasToken = !!personalStatus?.token;
+  const isEditScopesMode = hasToken && panelMode === 'edit_scopes';
+  const isRotateMode = hasToken && panelMode === 'rotate';
+  const activeAvailableScopeSet = isEditScopesMode ? editAvailableScopeSet : availableScopeSet;
+
   const personalScopeDefs = useMemo(
     () =>
       MCP_SCOPE_DEFINITIONS.filter(
         (def) =>
           def.section === 'personal' &&
-          (!supportsScoped || availableScopeSet.has(def.key)),
+          (!supportsScoped || activeAvailableScopeSet.has(def.key)),
       ),
-    [supportsScoped, availableScopeSet],
+    [supportsScoped, activeAvailableScopeSet],
   );
 
   const vaultScopeDef = useMemo(
@@ -659,18 +854,23 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
       MCP_SCOPE_DEFINITIONS.find(
         (def) =>
           def.section === 'vault' &&
-          (!supportsScoped || availableScopeSet.has(def.key)),
+          (!supportsScoped || activeAvailableScopeSet.has(def.key)),
       ) ?? null,
-    [supportsScoped, availableScopeSet],
+    [supportsScoped, activeAvailableScopeSet],
   );
 
   const adminScopeDefs = useMemo(() => {
     if (!isAdmin) return [];
     if (!supportsScoped) return [];
     return MCP_SCOPE_DEFINITIONS.filter(
-      (def) => def.section === 'admin' && availableScopeSet.has(def.key),
+      (def) => def.section === 'admin' && activeAvailableScopeSet.has(def.key),
     );
-  }, [isAdmin, supportsScoped, availableScopeSet]);
+  }, [isAdmin, supportsScoped, activeAvailableScopeSet]);
+
+  const unrecognizedSelectedScopes = useMemo(
+    () => getUnrecognizedScopes(selectedScopes),
+    [selectedScopes],
+  );
 
   const grantedScopeLabels = useMemo(
     () => resolveGrantedScopeLabels(personalStatus?.token),
@@ -682,6 +882,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     () => getAccessibleMcpTools({ isAdmin, mode }),
     [isAdmin, mode],
   );
+
+  const grantedToolCount = useMemo(() => {
+    if (!personalStatus?.token) return 0;
+    return accessibleTools.filter(
+      (tool) => getMcpToolGrantStatus(tool.name, personalStatus.token?.scopes) === 'granted',
+    ).length;
+  }, [accessibleTools, personalStatus?.token]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = { all: accessibleTools.length };
@@ -715,8 +922,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
   const allowSelfService =
     personalStatus?.allow_user_self_service ?? adminConfig?.allow_user_self_service ?? true;
 
-  const hasToken = !!personalStatus?.token;
-  const showGeneratorView = !hasToken || isReconfiguring;
+  const showScopeFormView = !hasToken || isEditScopesMode || isRotateMode;
   const requiredAdminPatch = useMemo(
     () => getRequiredAdminPolicyPatch(personalStatus, isAdmin),
     [personalStatus, isAdmin],
@@ -725,6 +931,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     !issuingToken && savingAdminKey === null && supportsScoped && requiredAdminPatch !== null;
   const canDirectIssue =
     !issuingToken && savingAdminKey === null && supportsScoped && !issueBlockedReason;
+  const canSaveScopesEdit =
+    isEditScopesMode &&
+    !savingScopesEdit &&
+    !loadingScopesEdit &&
+    !editConflictMessage &&
+    !!editRevision &&
+    !scopeEditBlockedReason;
   const adminEnableImpact = useMemo(
     () =>
       requiredAdminPatch
@@ -736,18 +949,26 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
     [requiredAdminPatch, hasToken, selectedScopes.length],
   );
 
-  // 若全站策略已恢复允许或离开生成视图，自动收起确认条
+  // 若全站策略已恢复允许或离开生成/轮换视图，自动收起确认条
   useEffect(() => {
-    if (!requiredAdminPatch || !showGeneratorView) {
+    if (!requiredAdminPatch || !showScopeFormView || isEditScopesMode) {
       setConfirmEnableIssueOpen(false);
     }
-  }, [requiredAdminPatch, showGeneratorView]);
+    if (!isRotateMode) {
+      setConfirmRotateOpen(false);
+    }
+  }, [requiredAdminPatch, showScopeFormView, isEditScopesMode, isRotateMode]);
 
   const renderScopeRow = (def: McpScopeDefinition) => {
     const checked = selectedScopes.includes(def.key);
     const isVaultRow = def.requiresVaultUnlock;
-    const locked = isVaultRow && !vaultUnlocked;
-    const disabled = !supportsScoped || locked || issuingToken;
+    const preserveExistingFavorites = isEditScopesMode && editPreserveExistingFavorites;
+    const locked = isVaultRow && !vaultUnlocked && !preserveExistingFavorites;
+    const busy = issuingToken || savingScopesEdit || loadingScopesEdit;
+    const disabled = !supportsScoped || locked || busy || (isEditScopesMode && !!editConflictMessage);
+    const toggleOpts = isEditScopesMode
+      ? { preserveExistingPrivateFavorites: editPreserveExistingFavorites }
+      : undefined;
 
     const rowBorderClass = locked
       ? 'bg-[#f5b942]/[0.03] border-[#f5b942]/25 border-l-2 border-l-[#f5b942]'
@@ -766,7 +987,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         onClick={() => {
           if (disabled) return;
           setSelectedScopes((prev) =>
-            toggleScopeSelection(prev, def.key, availableScopeSet, vaultUnlocked),
+            toggleScopeSelection(prev, def.key, activeAvailableScopeSet, vaultUnlocked, toggleOpts),
           );
         }}
         role="checkbox"
@@ -778,7 +999,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           if (e.key === ' ' || e.key === 'Enter') {
             e.preventDefault();
             setSelectedScopes((prev) =>
-              toggleScopeSelection(prev, def.key, availableScopeSet, vaultUnlocked),
+              toggleScopeSelection(prev, def.key, activeAvailableScopeSet, vaultUnlocked, toggleOpts),
             );
           }
         }}
@@ -804,6 +1025,11 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                 未解锁
               </span>
             )}
+            {isVaultRow && !vaultUnlocked && preserveExistingFavorites && checked && (
+              <span className="px-1.5 py-0.5 text-[11px] font-semibold border border-primary/35 bg-primary/10 text-primary">
+                已授保留
+              </span>
+            )}
             {def.sensitiveTag && (
               <span
                 className={`px-1.5 py-0.5 text-[11px] font-semibold border ${
@@ -817,6 +1043,19 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
             )}
           </div>
           <div className="mt-0.5 text-xs text-gray-400">{def.description}</div>
+          {def.toolNames && def.toolNames.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-gray-500">对应工具：</span>
+              {def.toolNames.map((toolName) => (
+                <code
+                  key={toolName}
+                  className="px-1.5 py-0.5 text-[11px] font-mono border border-white/10 bg-black/50 text-cyan-300"
+                >
+                  {toolName}
+                </code>
+              ))}
+            </div>
+          )}
         </div>
 
         {locked && onNavigateToVault && (
@@ -898,31 +1137,80 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
         </div>
         {renderManualCopy('endpoint', '服务地址', endpointUrl)}
 
-        {showGeneratorView ? (
+        {showScopeFormView ? (
           <>
-            {/* 生成前视图 */}
+            {/* 生成前 / 原地修改权限 / 重新生成视图 */}
             <div className="p-4 sm:p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="inline-flex items-center gap-2 text-[17px] font-bold text-white tracking-wide">
-                  <KeyRound size={18} className="text-primary shrink-0" />
-                  <span>{isReconfiguring ? '重新生成密钥' : '生成密钥'}</span>
-                </h2>
-                {isReconfiguring && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="inline-flex items-center gap-2 text-[17px] font-bold text-white tracking-wide">
+                    {isEditScopesMode ? (
+                      <SlidersHorizontal size={18} className="text-primary shrink-0" />
+                    ) : (
+                      <KeyRound size={18} className="text-primary shrink-0" />
+                    )}
+                    <span>
+                      {isEditScopesMode
+                        ? '修改密钥权限'
+                        : isRotateMode
+                          ? '重新生成密钥'
+                          : '生成密钥'}
+                    </span>
+                  </h2>
+                  {isEditScopesMode && (
+                    <span className="px-2 py-0.5 text-[11px] font-semibold border border-primary/35 bg-primary/10 text-primary">
+                      保留原密钥 · 不更换密钥
+                    </span>
+                  )}
+                </div>
+                {(isEditScopesMode || isRotateMode) && (
                   <button
                     type="button"
+                    disabled={savingScopesEdit || issuingToken}
                     onClick={() => {
                       setConfirmEnableIssueOpen(false);
-                      setIsReconfiguring(false);
+                      setConfirmRotateOpen(false);
+                      setEditConflictMessage(null);
+                      setPanelMode('overview');
                     }}
-                    className="px-2.5 py-1 text-xs border border-white/15 text-gray-300 hover:text-white hover:bg-white/5 transition-colors"
+                    className="px-2.5 py-1 text-xs border border-white/15 text-gray-300 hover:text-white hover:bg-white/5 transition-colors disabled:opacity-50"
                   >
                     返回
                   </button>
                 )}
               </div>
 
+              {/* 原地改权并发版本冲突提示 + 刷新按钮 */}
+              {isEditScopesMode && editConflictMessage && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3 border border-[#f5b942]/45 border-l-2 border-l-[#f5b942] bg-[#f5b942]/10 text-xs text-[#fde6b0]">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <AlertTriangle size={15} className="text-[#f5b942] shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{editConflictMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingScopesEdit}
+                    onClick={() => void handleLoadScopesForEdit(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-[#f5b942] text-[#031015] hover:brightness-110 transition-all shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw size={12} className={loadingScopesEdit ? 'animate-spin' : ''} />
+                    <span>{loadingScopesEdit ? '刷新中…' : '刷新最新权限'}</span>
+                  </button>
+                </div>
+              )}
+
+              {/* 旧版密钥原地改权说明 */}
+              {isEditScopesMode && personalStatus?.token?.legacy && (
+                <div className="flex items-start gap-2 px-3.5 py-2.5 border border-primary/25 border-l-2 border-l-primary bg-primary/5 text-xs text-gray-200 leading-relaxed">
+                  <AlertCircle size={15} className="text-primary shrink-0 mt-0.5" />
+                  <span>
+                    当前为旧版密钥，已按现有有效权限回显。保存权限变更后将转为明确授权且保留原密钥与已连接会话（不返回明文）。
+                  </span>
+                </div>
+              )}
+
               {/* 策略受阻 / 旧服务端禁止降级提示 */}
-              {issueBlockedReason && (
+              {!isEditScopesMode && issueBlockedReason && (
                 <div
                   className={`flex items-start gap-2.5 px-3.5 py-2.5 border border-l-2 text-xs leading-relaxed ${
                     !supportsScoped || !globalEnabled
@@ -935,6 +1223,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     {issueBlockedReason}
                     {canEnableAndIssue ? ' 点击下方「开启并生成」确认后可同步开启并签发。' : ''}
                   </span>
+                </div>
+              )}
+
+              {isEditScopesMode && scopeEditBlockedReason && (
+                <div className="flex items-start gap-2.5 px-3.5 py-2.5 border border-[#ff4769]/40 border-l-2 border-l-[#ff4769] bg-[#ff4769]/10 text-[#ffd0d8] text-xs leading-relaxed">
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                  <span>{scopeEditBlockedReason}</span>
                 </div>
               )}
 
@@ -974,26 +1269,67 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* 未识别已授权项（保存时原样保留） */}
+              {isEditScopesMode && unrecognizedSelectedScopes.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/[0.06]">
+                    <span className="text-xs font-bold text-gray-300 tracking-wide">其他已授权项</span>
+                    <span className="text-[11.5px] text-gray-500">未识别项 · 保存时原样保留</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 px-3 py-2.5 bg-white/[0.02] border border-white/10">
+                    {unrecognizedSelectedScopes.map((scope) => (
+                      <code
+                        key={scope}
+                        className="px-2 py-0.5 text-[11px] font-mono border border-primary/30 bg-primary/10 text-primary"
+                      >
+                        {scope}
+                      </code>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* 底部操作条 + 管理员原位开启确认 */}
+            {/* 底部操作条：原地保存权限 / 独立二次确认重新生成 / 管理员原位开启确认 */}
             <div className="px-4 sm:px-5 py-3.5 bg-black/35 border-t border-white/10 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs text-gray-300 space-y-0.5">
                   <div>
                     已选 <strong className="text-primary font-bold">{selectedScopes.length}</strong> 项权限
-                    {isReconfiguring && (
+                    {isEditScopesMode ? (
+                      <span className="text-primary/90"> · 仅更新权限，原密钥保持不变</span>
+                    ) : isRotateMode ? (
                       <span className="text-[#f5b942]"> · 重新生成将使旧密钥立即失效</span>
-                    )}
+                    ) : null}
                   </div>
                   {selectedScopes.length === 0 && (
                     <div className="text-[11.5px] text-[#f5b942]">
-                      未勾选任何权限时，生成的密钥将无法调用任何工具。
+                      未勾选任何权限时，该密钥将无法调用任何工具。
                     </div>
                   )}
                 </div>
 
-                {canEnableAndIssue ? (
+                {isEditScopesMode ? (
+                  <button
+                    type="button"
+                    disabled={!canSaveScopesEdit}
+                    onClick={() => void handleSaveScopesEdit()}
+                    style={canSaveScopesEdit ? CHAMFER_PRIMARY_STYLE : undefined}
+                    className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold tracking-wide transition-all ${
+                      canSaveScopesEdit
+                        ? 'bg-primary text-[#031015] shadow-[0_0_18px_rgba(0,243,255,0.28)] hover:brightness-110'
+                        : 'bg-white/5 border border-white/10 text-gray-500 cursor-not-allowed'
+                    }`}
+                  >
+                    {savingScopesEdit ? (
+                      <RefreshCw size={15} className="animate-spin" />
+                    ) : (
+                      <Check size={15} />
+                    )}
+                    <span>{savingScopesEdit ? '保存中…' : '保存权限'}</span>
+                  </button>
+                ) : canEnableAndIssue ? (
                   <button
                     type="button"
                     disabled={issuingToken || savingAdminKey !== null}
@@ -1009,10 +1345,29 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     <span>
                       {issuingToken
                         ? '处理中…'
-                        : isReconfiguring
+                        : isRotateMode
                           ? '开启并重新生成'
                           : '开启并生成'}
                     </span>
+                  </button>
+                ) : isRotateMode ? (
+                  <button
+                    type="button"
+                    disabled={!canDirectIssue}
+                    onClick={() => setConfirmRotateOpen((prev) => !prev)}
+                    style={canDirectIssue ? CHAMFER_PRIMARY_STYLE : undefined}
+                    className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold tracking-wide transition-all ${
+                      canDirectIssue
+                        ? 'bg-primary text-[#031015] shadow-[0_0_18px_rgba(0,243,255,0.28)] hover:brightness-110'
+                        : 'bg-white/5 border border-white/10 text-gray-500 cursor-not-allowed'
+                    }`}
+                  >
+                    {issuingToken ? (
+                      <RefreshCw size={15} className="animate-spin" />
+                    ) : (
+                      <RotateCw size={15} />
+                    )}
+                    <span>{issuingToken ? '生成中…' : '重新生成密钥'}</span>
                   </button>
                 ) : (
                   <button
@@ -1031,18 +1386,47 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     ) : (
                       <KeyRound size={15} />
                     )}
-                    <span>
-                      {issuingToken
-                        ? '生成中…'
-                        : isReconfiguring
-                          ? '重新生成密钥'
-                          : '生成密钥'}
-                    </span>
+                    <span>{issuingToken ? '生成中…' : '生成密钥'}</span>
                   </button>
                 )}
               </div>
 
-              {confirmEnableIssueOpen && adminEnableImpact && (
+              {/* 重新生成独立二次确认条 */}
+              {isRotateMode && confirmRotateOpen && !canEnableAndIssue && (
+                <div className="px-3.5 py-3 border border-[#ff4769]/40 border-l-2 border-l-[#ff4769] bg-[#ff4769]/10 space-y-2.5 text-xs text-[#ffd0d8]">
+                  <div className="font-bold text-white">确认重新生成个人 MCP 密钥？</div>
+                  <ul className="list-disc pl-4 space-y-1 text-[#ffd0d8]/90 leading-relaxed">
+                    <li>重新生成将签发一把全新密钥，旧密钥与所有已连接客户端会话将立即失效。</li>
+                    {canEditTokenScopes && (
+                      <li>如仅需增删权限且希望保留原密钥，请返回使用「修改权限」。</li>
+                    )}
+                    {selectedScopes.length === 0 && (
+                      <li>当前未勾选任何权限，签发出的新密钥将不具备任何工具调用权限。</li>
+                    )}
+                  </ul>
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={issuingToken}
+                      onClick={() => setConfirmRotateOpen(false)}
+                      className="px-3 py-1.5 border border-white/15 bg-white/5 text-gray-200 hover:bg-white/10 transition-colors"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={issuingToken}
+                      onClick={() => void handleIssueToken()}
+                      className="px-3.5 py-1.5 bg-[#ff4769] text-white font-bold hover:brightness-110 transition-all inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {issuingToken && <RefreshCw size={12} className="animate-spin" />}
+                      <span>确认重新生成</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!isEditScopesMode && confirmEnableIssueOpen && adminEnableImpact && (
                 <div className="px-3.5 py-3 border border-[#f5b942]/40 border-l-2 border-l-[#f5b942] bg-[#f5b942]/10 space-y-2.5 text-xs text-[#fde6b0]">
                   <div className="font-bold text-white">
                     确认开启以下全站策略并签发密钥：{adminEnableImpact.switchLabels.join('、')}
@@ -1068,7 +1452,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                       className="px-3.5 py-1.5 bg-primary text-[#031015] font-bold hover:brightness-110 transition-all inline-flex items-center gap-1.5 disabled:opacity-50"
                     >
                       {issuingToken && <RefreshCw size={12} className="animate-spin" />}
-                      <span>{isReconfiguring ? '确认开启并重新生成' : '确认开启并生成'}</span>
+                      <span>{isRotateMode ? '确认开启并重新生成' : '确认开启并生成'}</span>
                     </button>
                   </div>
                 </div>
@@ -1146,11 +1530,13 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
 
             {personalStatus?.token?.legacy && (
               <div className="text-xs text-[#f5b942]/90">
-                此密钥沿用旧版个人基础权限；如需调整权限或开启管理员操作，请主动重新生成（重新签发将使原连接失效）。
+                {canEditTokenScopes
+                  ? '此密钥沿用旧版个人基础权限；点击「修改权限」可在不更换密钥的前提下调整授权（首次保存变更后转为明确授权）。'
+                  : '此密钥沿用旧版个人基础权限；如需调整权限或开启管理员操作，请主动重新生成（重新签发将使原连接失效）。'}
               </div>
             )}
 
-            {/* 主操作行：可恢复或当前内存有明文时常驻 复制密钥 / 复制完整配置 / 撤销密钥 */}
+            {/* 主操作行：复制密钥 / 复制完整配置 / 修改权限（原密钥原地改权） / 撤销密钥 */}
             <div className="flex flex-wrap gap-2.5 pt-1">
               {tokenCopyState.canFetchCopy || oneTimeToken ? (
                 <>
@@ -1198,11 +1584,34 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     </span>
                   </button>
                 </>
-              ) : (
+              ) : null}
+
+              {canEditTokenScopes && (
+                <button
+                  type="button"
+                  disabled={loadingScopesEdit || !!scopeEditBlockedReason}
+                  title={scopeEditBlockedReason ?? '不更换密钥，原地修改当前密钥权限'}
+                  onClick={() => void handleLoadScopesForEdit(false)}
+                  className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold border transition-colors ${
+                    !loadingScopesEdit && !scopeEditBlockedReason
+                      ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/20'
+                      : 'border-white/10 bg-white/5 text-gray-500 cursor-not-allowed'
+                  } ${!(tokenCopyState.canFetchCopy || oneTimeToken) ? 'flex-1 min-w-[160px]' : ''}`}
+                >
+                  {loadingScopesEdit ? (
+                    <RefreshCw size={15} className="animate-spin" />
+                  ) : (
+                    <SlidersHorizontal size={15} />
+                  )}
+                  <span>{loadingScopesEdit ? '读取中…' : '修改权限'}</span>
+                </button>
+              )}
+
+              {!(tokenCopyState.canFetchCopy || oneTimeToken) && !canEditTokenScopes && (
                 <button
                   type="button"
                   disabled={!supportsScoped || (!canDirectIssue && !canEnableAndIssue)}
-                  onClick={handleEnterReconfigure}
+                  onClick={handleEnterRotate}
                   className={`flex-1 min-w-[160px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold border transition-colors ${
                     supportsScoped && (canDirectIssue || canEnableAndIssue)
                       ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/20'
@@ -1210,7 +1619,7 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                   }`}
                 >
                   <RotateCw size={15} />
-                  <span>修改权限并重新生成</span>
+                  <span>重新生成密钥</span>
                 </button>
               )}
 
@@ -1291,15 +1700,27 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              {supportsScoped && (canDirectIssue || canEnableAndIssue) && (
-                <button
-                  type="button"
-                  onClick={handleEnterReconfigure}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-white/15 text-gray-300 hover:text-white hover:bg-white/5 transition-colors"
-                >
-                  <RotateCw size={12} /> 调整权限并重新生成
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canEditTokenScopes && (
+                  <button
+                    type="button"
+                    disabled={loadingScopesEdit || !!scopeEditBlockedReason}
+                    onClick={() => void handleLoadScopesForEdit(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-primary/35 text-primary hover:bg-primary/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <SlidersHorizontal size={12} /> 修改权限（保留原密钥）
+                  </button>
+                )}
+                {supportsScoped && (canDirectIssue || canEnableAndIssue) && (
+                  <button
+                    type="button"
+                    onClick={handleEnterRotate}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-white/15 text-gray-300 hover:text-white hover:bg-white/5 transition-colors"
+                  >
+                    <RotateCw size={12} /> 重新生成密钥（更换密钥）
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 disabled={refreshing}
@@ -1498,7 +1919,11 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           <span className="inline-flex items-center gap-2 text-xs font-bold text-gray-300">
             <Wrench size={14} className="text-primary" />
             <span>可用工具目录</span>
-            <span className="font-mono text-[11px] text-gray-500">({accessibleTools.length})</span>
+            <span className="font-mono text-[11px] text-gray-500">
+              {hasToken
+                ? `(已授权 ${grantedToolCount} / 共 ${accessibleTools.length})`
+                : `(${accessibleTools.length})`}
+            </span>
           </span>
           <ChevronDown size={15} className="text-gray-400 transition-transform group-open:rotate-180" />
         </summary>
@@ -1550,6 +1975,9 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
             {filteredTools.map((tool) => {
               const accessMeta = MCP_TOOL_ACCESS_META[tool.access];
+              const grantStatus = hasToken
+                ? getMcpToolGrantStatus(tool.name, personalStatus?.token?.scopes)
+                : null;
               return (
                 <div
                   key={tool.name}
@@ -1559,9 +1987,26 @@ export const McpSettingsPanel: React.FC<McpSettingsPanelProps> = ({
                     <code className="text-xs font-mono text-primary font-semibold truncate">
                       {tool.name}
                     </code>
-                    <span className={`px-1.5 py-0.5 text-[10px] border shrink-0 ${accessMeta.badgeClass}`}>
-                      {accessMeta.label}
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {grantStatus === 'granted' && (
+                        <span className="px-1.5 py-0.5 text-[10px] border border-emerald-500/35 bg-emerald-500/15 text-emerald-300">
+                          已授权
+                        </span>
+                      )}
+                      {grantStatus === 'not_granted' && (
+                        <span className="px-1.5 py-0.5 text-[10px] border border-white/10 bg-white/5 text-gray-400">
+                          未授权
+                        </span>
+                      )}
+                      {grantStatus === 'shared_admin_only' && (
+                        <span className="px-1.5 py-0.5 text-[10px] border border-white/10 bg-white/[0.03] text-gray-500">
+                          仅共享令牌
+                        </span>
+                      )}
+                      <span className={`px-1.5 py-0.5 text-[10px] border ${accessMeta.badgeClass}`}>
+                        {accessMeta.label}
+                      </span>
+                    </div>
                   </div>
                   <p className="text-[11.5px] text-gray-400 leading-snug">{tool.descriptionZh}</p>
                 </div>

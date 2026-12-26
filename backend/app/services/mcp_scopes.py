@@ -9,15 +9,20 @@ PRIVATE_FAVORITES = "private_favorites"
 LIBRARY_MANAGE = "library_manage"
 USER_MANAGE = "user_manage"
 RESOURCE_CLEANUP = "resource_cleanup"
+RESOURCE_PATH_MIGRATE = "resource_path_migrate"
 
 PERSONAL_SCOPES = (CATALOG_READ, HISTORY_SYNC, SUBTITLE_ACCESS, PRIVATE_FAVORITES)
 ADMIN_SCOPES = frozenset({LIBRARY_MANAGE, USER_MANAGE})
-ALL_SCOPES = ADMIN_SCOPES.union(PERSONAL_SCOPES, {RESOURCE_CLEANUP})
+ALL_SCOPES = ADMIN_SCOPES.union(PERSONAL_SCOPES, {RESOURCE_CLEANUP, RESOURCE_PATH_MIGRATE})
 
 
 def available_scopes(*, admin, account_mode):
-    return PERSONAL_SCOPES + ((RESOURCE_CLEANUP,) if account_mode else ()) + ((LIBRARY_MANAGE,) if admin else ()) + (
-        (USER_MANAGE,) if admin and account_mode else ()
+    return (
+        PERSONAL_SCOPES
+        + ((RESOURCE_CLEANUP,) if account_mode else ())
+        + (RESOURCE_PATH_MIGRATE,)
+        + ((LIBRARY_MANAGE,) if admin else ())
+        + ((USER_MANAGE,) if admin and account_mode else ())
     )
 
 

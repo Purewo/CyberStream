@@ -1,5 +1,7 @@
 package com.purewo.cyberstream
 
+import coil3.SingletonImageLoader
+import com.purewo.cyberstream.data.AuthStatus
 import android.app.Application
 import android.content.Context
 import android.os.Build
@@ -22,6 +24,7 @@ import com.purewo.cyberstream.download.ServerDownloadGateway
 import com.purewo.cyberstream.download.downloadHttpClient
 import com.purewo.cyberstream.playback.HistoryReporter
 import com.purewo.cyberstream.playback.PlaybackProgressBus
+import com.purewo.cyberstream.playback.SeasonLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,14 +109,36 @@ class AppContainer(context: Context, configureHttp: OkHttpClient.Builder.() -> U
 
     fun preview(key: String): Movie? = previews[key]
 
+    /** 启动时先恢复上次的归属，连不上服务器也能看到自己的下载。 */
+    fun restoreDownloads() = downloads.use(settings.state.value.downloadOwner)
+
+    /** 下载按服务器和账号分开保存。[resumed] 表示沿用本机已有的登录，此时旧版本留下的下载归当前账号。 */
+    fun signedIn(auth: AuthStatus, resumed: Boolean) {
+        val owner = "${settings.state.value.apiBase}#${auth.userId ?: "local"}"
+        downloads.use(owner, adoptLegacy = resumed && settings.state.value.downloadOwner == null)
+        if (settings.state.value.downloadOwner != owner) scope.launch { settings.setDownloadOwner(owner) }
+        downloads.open()
+    }
+
     /** 切换账号或服务器时清除个人数据。 */
     fun resetPersonalData(clearCookies: Boolean) {
         if (clearCookies) cookies.clear()
         downloads.close()
+        downloads.use(SIGNED_OUT)
+        scope.launch { settings.setDownloadOwner(SIGNED_OUT) }
+        reporter.abandon()
         tickets.invalidate()
+        SeasonLoader.close()
         history.reset()
         previews.clear()
         libraryChanges.clear()
+        val images = SingletonImageLoader.get(appContext)
+        images.memoryCache?.clear()
+        scope.launch(Dispatchers.IO) { images.diskCache?.clear() }
+    }
+
+    private companion object {
+        const val SIGNED_OUT = "signed-out"
     }
 }
 

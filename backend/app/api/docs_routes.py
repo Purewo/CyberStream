@@ -221,7 +221,7 @@ def _classify_openapi_path(path):
         return "auth-users"
     if path.startswith("/api/v1/libraries"):
         return "libraries"
-    if path.startswith("/api/v1/resources/governance"):
+    if path.startswith(("/api/v1/resources/governance", "/api/v1/resources/path-")):
         return "governance"
     if path.startswith("/api/v1/jobs"):
         return "jobs"

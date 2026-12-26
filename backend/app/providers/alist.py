@@ -13,6 +13,12 @@ from .base import StorageProvider
 logger = logging.getLogger(__name__)
 
 
+class AListAPIError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
 class AListProvider(StorageProvider):
     ENDPOINT_CACHE_TTL_SECONDS = 1800
     ENDPOINT_PROBE_TIMEOUT_SECONDS = 1.5
@@ -265,9 +271,11 @@ class AListProvider(StorageProvider):
         message = payload.get('message') or payload.get('msg') or 'unknown error'
 
         if response.status_code >= 400:
-            raise ValueError(f"{self.platform} api http error {response.status_code}: {message}")
+            raise AListAPIError(
+                f"{self.platform} api http error {response.status_code}: {message}", response.status_code
+            )
         if code != 200:
-            raise ValueError(f"{self.platform} api error {code}: {message}")
+            raise AListAPIError(f"{self.platform} api error {code}: {message}", code)
         return payload.get('data')
 
     @staticmethod
@@ -453,6 +461,17 @@ class AListProvider(StorageProvider):
             return bool((entry or {}).get('is_dir', False))
         except Exception:
             return False
+
+    def file_exists(self, relative_path):
+        try:
+            entry = self._get_entry(relative_path)
+        except AListAPIError as error:
+            if error.code == 404:
+                return False
+            raise
+        if not isinstance(entry, dict) or not isinstance(entry.get("is_dir"), bool):
+            raise ValueError("Invalid storage file metadata")
+        return not entry["is_dir"]
 
     def health_check(self, relative_path=''):
         path = self._clean_relative_path(relative_path)

@@ -6,7 +6,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from collections import defaultdict
 from datetime import datetime, timezone
-from flask import current_app
+from flask import current_app, has_request_context
+from backend.app.services.scan_scope import ScanActor, is_personal_cloud_source, relative_path
 from backend.app.db.database import scanner_adapter as db
 from backend.app.metadata import metadata_pipeline
 from backend.app.services.media_path_cleaner import MediaPathCleaner
@@ -23,7 +24,9 @@ class CyberScanner:
 
     def __init__(self):
         self.is_scanning = False
+        self.scope = self._status_scope = self.actor = None
         self._scan_run_lock = threading.Lock()
+        self._personal_write_lock = threading.Lock()
         self._status_lock = threading.Lock()
         self._status_stop_event = None
         self._status_reporter = None
@@ -36,13 +39,38 @@ class CyberScanner:
         with self._status_lock:
             return copy.deepcopy(self.scan_status)
 
-    def try_start_scan(self):
+    def status_for(self, actor):
+        with self._status_lock:
+            scope = self._status_scope
+            snapshot = copy.deepcopy(self.scan_status)
+        if actor and actor.admin and (not scope or scope.actor.admin):
+            return snapshot
+        idle = self._snapshot_progress_state(self._build_progress_state())
+        if not actor or not scope or actor != scope.actor:
+            return idle
+        try:
+            for binding_id, source_id, *_ in scope.bindings:
+                scope.check(binding_id, source_id)
+        except PermissionError:
+            return idle
+        # Provider exceptions can include signed URLs or remote headers.
+        snapshot["recent_errors"] = []
+        return snapshot
+
+    def try_start_scan(self, scope=None):
+        actor = scope.actor if scope else None
+        if not scope and has_request_context():
+            actor = ScanActor.current()
+            if not actor or not actor.admin:
+                return False
         if not self._scan_run_lock.acquire(blocking=False):
             return False
+        self.scope, self.actor = scope, actor
         self.is_scanning = True
         return True
 
     def finish_scan(self):
+        self.scope = self.actor = None
         self.is_scanning = False
         if self._scan_run_lock.locked():
             self._scan_run_lock.release()
@@ -170,6 +198,7 @@ class CyberScanner:
     def _begin_scan_session(self, current_source=''):
         self._stop_status_reporter()
         with self._status_lock:
+            self._status_scope = self.scope
             self._progress_state = self._build_progress_state()
             self._progress_state.update({
                 "status": "scanning",
@@ -304,7 +333,7 @@ class CyberScanner:
         return self.cleaner.parse_path_metadata(file_path).to_dict()
 
     # --- PHASE 1: 并发索引 ---
-    def _phase_1_index(self, provider, start_path=''):
+    def _phase_1_index(self, provider, start_path='', *, binding_id=None, source_id=None):
         logger.info("Scan phase 1 started: indexing file structure start_path=%s", start_path)
         start_time = time.time()
         self._update_progress(
@@ -324,8 +353,15 @@ class CyberScanner:
         all_files = []
         max_workers = 8 if provider.config.get('type') == 'webdav' else 4
 
+        def list_directory(path):
+            if self.scope:
+                with app.app_context():
+                    self.scope.check(binding_id, source_id)
+            return provider.list_items(path)
+
+        app = current_app._get_current_object() if self.scope else None
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(provider.list_items, start_path): start_path}
+            futures = {executor.submit(list_directory, start_path): start_path}
 
             while futures:
                 done, _ = wait(futures, return_when=FIRST_COMPLETED)
@@ -337,9 +373,18 @@ class CyberScanner:
                         items = future.result()
                         self._increment_progress(indexed_dirs=1)
                         for item in items:
+                            if self.scope and self.scope.owner_id is not None:
+                                try:
+                                    child = relative_path(item.get("path"))
+                                    name = item.get("name")
+                                    if not name or "/" in name or child != self._prefix_relative_path(dir_path, name):
+                                        continue
+                                    item = dict(item, path=child)
+                                except PermissionError:
+                                    continue
                             if item['isdir']:
                                 if not ResourceValidator.is_ignored_folder(item['name']):
-                                    new_future = executor.submit(provider.list_items, item['path'])
+                                    new_future = executor.submit(list_directory, item['path'])
                                     futures[new_future] = item['path']
                             else:
                                 if ResourceValidator.is_probable_promotional_video(item.get('name'), item.get('size')):
@@ -759,6 +804,15 @@ class CyberScanner:
         library_source_id=None,
         scraper_policy=None,
     ):
+        personal = self.scope and self.scope.owner_id is not None
+        if self.scope:
+            self.scope.check(library_source_id, source_id)
+        if personal:
+            # Untrusted sidecars must not supply shared catalog fields or image URLs.
+            policy, _ = metadata_scraper.normalize_scraper_policy(scraper_policy)
+            allowed = {"tmdb", "local"} if scrape_enabled else {"local"}
+            order = [key for key in policy["provider_order"] if key in allowed]
+            scraper_policy = {"provider_order": order or ["local"]}
         entity_context = metadata_pipeline.build_entity_context(key, files)
         parsed_info = entity_context.to_parsed_media_info()
         if provider is None:
@@ -777,22 +831,26 @@ class CyberScanner:
             library_source_id=library_source_id,
             scraper_policy=scraper_policy or {},
             files=files,
+            personal_scan=bool(personal),
         ))
         scrape_raw = scrape_result.raw if isinstance(scrape_result.raw, dict) else {}
-        if provider is not None:
-            parsed_info.extras['nfo_payloads'] = self._load_nfo_payloads(provider, entity_context)
-        try:
-            resolution = metadata_pipeline.resolve_metadata(parsed_info)
-            meta_data = dict(resolution.meta_data)
-        except Exception as e:
-            logger.info(
-                "Legacy metadata pipeline skipped title=%r year=%s error=%s",
-                entity_context.title,
-                entity_context.year,
-                e,
-            )
-            resolution = None
-            meta_data = {}
+        resolution = None
+        meta_data = {}
+        if not personal:
+            if provider is not None:
+                parsed_info.extras['nfo_payloads'] = self._load_nfo_payloads(provider, entity_context)
+            try:
+                resolution = metadata_pipeline.resolve_metadata(parsed_info)
+                meta_data = dict(resolution.meta_data)
+            except Exception as e:
+                logger.info(
+                    "Legacy metadata pipeline skipped title=%r year=%s error=%s",
+                    entity_context.title,
+                    entity_context.year,
+                    e,
+                )
+                resolution = None
+                meta_data = {}
         if scrape_result.metadata:
             meta_data.update(scrape_result.metadata)
         logger.info(
@@ -852,14 +910,24 @@ class CyberScanner:
                         "provider": scrape_result.provider,
                         "confidence": scrape_result.confidence,
                         "matched_id": scrape_result.matched_id,
-                        "warnings": scrape_result.warnings,
+                        "warnings": [] if personal else scrape_result.warnings,
                         "final_title_source": scrape_raw.get('final_title_source'),
                         "final_year_source": scrape_raw.get('final_year_source'),
                         "provider_order": scrape_raw.get('provider_order'),
                     },
                 },
             }
-            db.upsert_movie(meta_data, res_data, source_id)
+            if personal:
+                # Several independently parsed groups can resolve to the same movie.
+                with self._personal_write_lock:
+                    self.scope.check(library_source_id, source_id)
+                    db.insert_personal_resource(meta_data, res_data, source_id, library_id)
+            else:
+                if self.scope:
+                    self.scope.check(library_source_id, source_id)
+                elif self.actor:
+                    self.actor.check()
+                db.upsert_movie(meta_data, res_data, source_id)
 
     # --- 主入口 ---
     def scan_source(
@@ -878,6 +946,14 @@ class CyberScanner:
         display_root = ''
         try:
             display_root = self._normalize_root_path(root_path)
+            if self.actor:
+                self.actor.check()
+            if not self.scope and is_personal_cloud_source(source_obj):
+                raise PermissionError("Personal cloud sources require a personal library")
+            if self.scope:
+                binding, source_obj = self.scope.check(library_source_id, source_obj.id)
+                if library_id != self.scope.library_id or display_root != relative_path(binding.root_path):
+                    raise PermissionError("Invalid scan directory")
             media_type_hint = self._normalize_content_type_hint(content_type)
             current_source_name = source_obj.name if not display_root else f"{source_obj.name}:{display_root}"
             logger.info(
@@ -893,7 +969,8 @@ class CyberScanner:
             provider = provider_factory.get_provider(source_obj)
 
             start_path = display_root if display_root else ''
-            all_files = self._phase_1_index(provider, start_path=start_path)
+            index_options = dict(binding_id=library_source_id, source_id=source_obj.id) if self.scope else {}
+            all_files = self._phase_1_index(provider, start_path=start_path, **index_options)
             if not all_files:
                 logger.info("Scan source has no files name=%s root_path=%s", source_obj.name, display_root or '/')
                 # 把"索引到 0 个文件"也推到 recent_errors，否则前端 status 看
@@ -970,7 +1047,11 @@ class CyberScanner:
             logger.warning("Scanner running outside application context")
 
         try:
-            sources = db.get_all_sources()
+            if self.actor:
+                self.actor.check()
+                if not self.actor.admin:
+                    raise PermissionError("Admin required")
+            sources = [source for source in db.get_all_sources() if not is_personal_cloud_source(source)]
             if specific_source_id:
                 sources = [s for s in sources if s.id == specific_source_id]
 

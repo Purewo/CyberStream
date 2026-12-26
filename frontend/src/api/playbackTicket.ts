@@ -18,6 +18,11 @@ export function invalidateTicket(): void {
   inflight = null;
 }
 
+/** 标识当前登录会话与后端；退出登录、换账号或换后端后必然变化。 */
+export function ticketScope(): string {
+  return `${generation}|${getApiBase().replace(/\/+$/, '')}`;
+}
+
 export async function ensureTicket(): Promise<string | null> {
   const base = getApiBase().replace(/\/+$/, '');
   if (cached?.base === base && Date.now() < cached.expiresAt) return cached.ticket;

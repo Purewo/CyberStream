@@ -31,6 +31,10 @@ class StorageProvider:
         self.list_items(path)
         return True
 
+    def file_exists(self, path):
+        """Check a source-relative regular file without opening its stream."""
+        raise NotImplementedError
+
     def refresh_directory(self, path):
         """
         刷新上游目录缓存并返回目录内容。

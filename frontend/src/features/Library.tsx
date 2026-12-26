@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { Filter, Cpu,Globe, Calendar, AlertTriangle, Loader2, ScanLine } from 'lucide-react';
 import { MovieCard } from '../components/movies/Cards';
-import { Movie } from '../types';
+import { Movie, Library as LibraryType } from '../types';
 import { FILTERS } from '../constants';
 import { FilterTag, FilterTagsRow } from '../components/ui/CyberComponents';
 import { movieService, libraryService, systemService } from '../api';
+import type { AuthStatus } from '../api/auth';
+import { canManageLibrary, getScopedStorageKey, shouldRunAdminTmdbPrecheck } from './accountAccess';
 import { toast } from '../utils';
 
 // Mapping for API region names to Chinese
@@ -38,7 +40,30 @@ const GENRE_DISPLAY_MAP: Record<string, string> = {
   "Local": "本地"
 };
 
-export const Library = ({ onMovieSelect, initialType = "全部类型", initialSort = "update_time", activeLibraryId, onRequestBind }: { onMovieSelect: (m: Movie) => void; initialType?: string; initialSort?: string; activeLibraryId?: number | null; onRequestBind?: () => void }) => {
+export const Library = ({
+  onMovieSelect,
+  initialType = "全部类型",
+  initialSort = "update_time",
+  activeLibraryId,
+  activeLibrary = null,
+  authStatus = null,
+  authScopeKey = 'local',
+  onRequestBind,
+}: {
+  onMovieSelect: (m: Movie) => void;
+  initialType?: string;
+  initialSort?: string;
+  activeLibraryId?: number | null;
+  activeLibrary?: LibraryType | null;
+  authStatus?: AuthStatus | null;
+  authScopeKey?: string | null;
+  onRequestBind?: () => void;
+}) => {
+  const canScanActiveLibrary = Boolean(
+    activeLibraryId &&
+      activeLibraryId !== -1 &&
+      (!activeLibrary || canManageLibrary(activeLibrary, authStatus)),
+  );
   // Initial sort comes from user prefs (defaults to 'update_time' to match FILTERS).
   const [filters, setFilters] = useState({ type: initialType, region: "全部地区", year: "全部年份", sort: initialSort });
   const [libraryMovies, setLibraryMovies] = useState<Movie[]>([]);
@@ -61,8 +86,8 @@ export const Library = ({ onMovieSelect, initialType = "全部类型", initialSo
   // 用 localStorage 跨会话累计；mount 时记 startTs，unmount/可见性切换时把
   // 间隔加进来。后端幂等，达到阈值即调一次。
   useEffect(() => {
-    const KEY = 'cyber_data_miner_seconds';
-    const FLAG = 'cyber_data_miner_done';
+    const KEY = getScopedStorageKey('cyber_data_miner_seconds', authScopeKey);
+    const FLAG = getScopedStorageKey('cyber_data_miner_done', authScopeKey);
     if (localStorage.getItem(FLAG) === '1') return;
     let startTs = Date.now();
     let done = false;
@@ -325,11 +350,12 @@ export const Library = ({ onMovieSelect, initialType = "全部类型", initialSo
            <span>资源数据库 <span className="text-primary">// 影视档案</span></span>
         </h1>
         <div className="flex-grow h-[1px] bg-gradient-to-r from-primary/50 to-transparent"></div>
-        {activeLibraryId && activeLibraryId !== -1 && (
+        {canScanActiveLibrary && activeLibraryId && (
           <button
             onClick={async () => {
               // TMDB 守门员：未配置就先 toast 引导，避免扫描跑出一堆错条目。
-              try {
+              // 管理员才做 TMDB 守门员预检；普通用户无权访问 /v1/system/tmdb-config，直接交由后端校验。
+              if (shouldRunAdminTmdbPrecheck(authStatus)) try {
                 const { systemService } = await import('../api');
                 const cfg = await systemService.getTmdbConfig();
                 if (!cfg?.token_set) {

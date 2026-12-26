@@ -53,8 +53,6 @@ Reference SHA-256 from the original toolchain build:
 
 `8721422B552D0BEAE9222B265B6BE580EC2C6215493602D51195E361C8719916`
 
-Builds without the local AAR use the Android platform audio decoders.
-
 ## VC-1 video decoder
 
 `app/src/main/jniLibs/<abi>/libcybervc1.so` is a separate library with only the
@@ -66,6 +64,10 @@ Linux or WSL:
 ```bash
 android/native/vc1/build.sh <ndk-r26b> <ffmpeg-6.0.1> android/app/src/main/jniLibs
 ```
+
+The source tree uses platform decoders until these optional local builds
+are installed. The AAR enables the extra audio decoders and the shared
+libraries enable VC-1 software decoding.
 
 ## Runtime policy
 

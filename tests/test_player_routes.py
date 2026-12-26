@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +17,11 @@ from backend.app import create_app
 from backend.app.extensions import db
 from backend.app.api.player_routes import _guess_video_mime_type
 from backend.app.models import MediaResource, Movie, StorageSource
-from backend.app.services.subtitles import clear_subtitle_discovery_cache, discover_resource_subtitles
+from backend.app.services.subtitles import (
+    clear_subtitle_discovery_cache,
+    discover_resource_subtitles,
+    invalidate_subtitle_discovery_for_locations,
+)
 
 
 class FakeRedirectStreamProvider:
@@ -65,6 +71,7 @@ class ExternalPlaybackRouteTests(unittest.TestCase):
             "TESTING": True,
             "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
             "TRUST_PROXY_HEADERS": True,
+            "CACHE_DIR": self.tempdir.name,
         })
         self.ctx = self.app.app_context()
         self.ctx.push()
@@ -196,6 +203,88 @@ class ExternalPlaybackRouteTests(unittest.TestCase):
         self.assertEqual(416, response.status_code)
         self.assertEqual("bytes */6", response.headers["Content-Range"])
         self.assertEqual("bytes", response.headers["Accept-Ranges"])
+
+    def test_committed_location_change_refreshes_sidecar_and_preserves_bound_default(self):
+        resource = self._resource()
+        resource_id = resource.id
+        original_path = resource.path
+        original_filename = resource.filename
+        stream_url = f"/api/v1/resources/{resource_id}/stream"
+        self._write_file(original_path, "old video")
+        self._write_file("Movies/External.Playback.Test.2026.en.srt", "old sidecar")
+        binder = self.client.post(
+            f"/api/v1/resources/{resource_id}/subtitles/upload",
+            data={
+                "file": (io.BytesIO(b"1\n00:00:00,000 --> 00:00:01,000\nBound subtitle\n"), "bound.en.srt"),
+                "set_default": "true",
+            },
+        )
+        self.assertEqual(200, binder.status_code)
+
+        before = discover_resource_subtitles(resource)
+        bound_id = before["default_subtitle_id"]
+        old_sidecar = next(item for item in before["items"] if item["source"] == "sidecar")
+        bound_url = f"{stream_url}?subtitle_id={bound_id}"
+        before_bound = self.client.get(bound_url).get_data()
+        self.assertIn(b"Bound subtitle", before_bound)
+        old_stream = self.client.get(stream_url, headers={"Range": "bytes=0-2"})
+        self.assertEqual((206, b"old"), (old_stream.status_code, old_stream.get_data()))
+
+        destination = "Archive/Renamed.mkv"
+        self._write_file(destination, "new video")
+        # An earlier lookup of this directory predates the sidecar arriving.
+        discover_resource_subtitles(SimpleNamespace(source=self.source, path=destination), bound_rows=[])
+        self._write_file("Archive/Renamed.en.srt", "new sidecar")
+        resource.path = destination
+        db.session.rollback()
+        self.assertEqual(original_path, resource.path)
+        self.assertEqual(b"old video", self.client.get(stream_url).get_data())
+
+        resource.path = destination
+        source_id = resource.source_id
+        db.session.commit()
+        invalidate_subtitle_discovery_for_locations([(source_id, original_path), (source_id, destination)])
+        db.session.expire_all()
+
+        new_stream = self.client.get(stream_url, headers={"Range": "bytes=0-2"})
+        self.assertEqual((206, b"new"), (new_stream.status_code, new_stream.get_data()))
+        self.assertEqual(original_filename, resource.filename)
+        after = discover_resource_subtitles(resource)
+        self.assertEqual(bound_id, after["default_subtitle_id"])
+        self.assertEqual(before_bound, self.client.get(bound_url).get_data())
+        self.assertEqual(404, self.client.get(f"{stream_url}?subtitle_id={old_sidecar['id']}").status_code)
+        new_sidecar = next(item for item in after["items"] if item["source"] == "sidecar")
+        self.assertEqual(b"new sidecar", self.client.get(f"{stream_url}?subtitle_id={new_sidecar['id']}").get_data())
+
+    def test_cloud_direct_link_uses_committed_source_and_path(self):
+        resource = self._resource()
+        first = StorageSource(name="Mock Archive One", type="alist", config={"base_url": "https://first.example.com"})
+        second = StorageSource(name="Mock Archive Two", type="alist", config={"base_url": "https://second.example.com"})
+        db.session.add_all([first, second])
+        db.session.flush()
+        resource.source_id = first.id
+        resource.path = "Old/Movie.mkv"
+        db.session.commit()
+        url = f"/api/v1/resources/{resource.id}/stream"
+
+        # Exercise the real AList URL construction while replacing its network boundary.
+        with (
+            patch("backend.app.providers.alist.AListProvider._resolve_request_base_url", autospec=True,
+                  side_effect=lambda _provider, base_url: base_url),
+            patch("backend.app.providers.alist.AListProvider._get_entry", autospec=True,
+                  side_effect=lambda _provider, path: {"sign": path.split("/")[0]}),
+        ):
+            before = self.client.get(url)
+            resource.source_id = second.id
+            resource.path = "New/Movie.mkv"
+            db.session.commit()
+            db.session.expire_all()
+            after = self.client.get(url)
+
+        self.assertEqual(302, before.status_code)
+        self.assertEqual("https://first.example.com/d/Old/Movie.mkv?sign=Old", before.headers["Location"])
+        self.assertEqual(302, after.status_code)
+        self.assertEqual("https://second.example.com/d/New/Movie.mkv?sign=New", after.headers["Location"])
 
     def test_stream_redirect_allows_public_provider_url(self):
         resource = self._resource()

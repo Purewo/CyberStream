@@ -1,4 +1,5 @@
 from backend.app.providers.base import StorageProviderError
+from backend.app.storage.authorization import AUTH_SESSION_KEY, PERSONAL_SOURCE_TYPES
 
 
 MASKED_SECRET_VALUE = '***'
@@ -969,6 +970,8 @@ def normalize_source_config(s_type, config):
         raise StorageProviderError("Storage config should be object", code=40033)
 
     raw_config = dict(config)
+    if normalized_type in PERSONAL_SOURCE_TYPES:
+        raw_config.pop(AUTH_SESSION_KEY, None)
     normalized = {}
     allowed_field_names = set()
     legacy_field_names = set(definition.get('legacy_config_fields', []))

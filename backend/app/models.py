@@ -209,6 +209,10 @@ class Library(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False, unique=True)
     slug = db.Column(db.String(100), nullable=False, unique=True, index=True)
+    owner_user_id = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
+    # Keep the legacy global uniqueness constraints in existing databases.
+    personal_name = db.Column(db.String(100))
+    personal_slug = db.Column(db.String(100))
     description = db.Column(db.Text)
     is_enabled = db.Column(db.Boolean, default=True, nullable=False)
     sort_order = db.Column(db.Integer, default=0, nullable=False)
@@ -218,12 +222,22 @@ class Library(db.Model):
 
     source_bindings = db.relationship('LibrarySource', backref='library', lazy='dynamic', cascade="all, delete-orphan")
     movie_memberships = db.relationship('LibraryMovieMembership', backref='library', lazy='dynamic', cascade="all, delete-orphan")
+    shares = db.relationship('LibraryShare', cascade="all, delete-orphan")
+
+    @property
+    def display_name(self):
+        return self.personal_name if self.personal_name is not None else self.name
+
+    @property
+    def display_slug(self):
+        return self.personal_slug if self.personal_slug is not None else self.slug
 
     def to_dict(self, include_sources=False):
         data = {
             "id": self.id,
-            "name": self.name,
-            "slug": self.slug,
+            "name": self.display_name,
+            "slug": self.display_slug,
+            "owner_user_id": self.owner_user_id,
             "description": self.description,
             "is_enabled": self.is_enabled,
             "sort_order": self.sort_order,
@@ -234,6 +248,21 @@ class Library(db.Model):
         if include_sources:
             data["sources"] = [binding.to_dict() for binding in self.source_bindings.order_by(LibrarySource.scan_order.asc(), LibrarySource.id.asc()).all()]
         return data
+
+
+db.Index('uq_libraries_personal_name', Library.owner_user_id, Library.personal_name, unique=True)
+db.Index('uq_libraries_personal_slug', Library.owner_user_id, Library.personal_slug, unique=True)
+
+
+class LibraryShare(db.Model):
+    __tablename__ = 'library_shares'
+    __table_args__ = (db.UniqueConstraint('library_id', 'user_id'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    library_id = db.Column(db.Integer, db.ForeignKey('libraries.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    user = db.relationship('User')
 
 
 class LibrarySource(db.Model):
@@ -257,7 +286,7 @@ class LibrarySource(db.Model):
 
     source = db.relationship('StorageSource', backref='library_bindings')
 
-    def to_dict(self):
+    def to_dict(self, *, include_source=True):
         return {
             "id": self.id,
             "library_id": self.library_id,
@@ -269,7 +298,7 @@ class LibrarySource(db.Model):
             "scan_order": self.scan_order,
             "is_enabled": self.is_enabled,
             "created_at": self.created_at.isoformat() if self.created_at else None,
-            "source": self.source.to_dict() if self.source else None,
+            "source": self.source.to_dict() if include_source and self.source else None,
         }
 
 
@@ -381,6 +410,7 @@ class McpAccess(db.Model):
     vault_pin_version = db.Column(db.DateTime)
     token_scopes = db.Column(db.JSON(none_as_null=True))
     token_ciphertext = db.Column(db.LargeBinary)
+    token_scope_revision = db.Column(db.String(32))
 
 
 class McpSession(db.Model):
@@ -591,12 +621,12 @@ class Movie(db.Model):
             return {item.season: item for item in items}
         return {item.season: item for item in items if not item.is_empty()}
 
-    def get_season_cards(self, user_history=None, resources=None):
+    def get_season_cards(self, user_history=None, resources=None, seasons=None):
         resources = resources if resources is not None else self.resources.all()
         if not resources:
             return []
 
-        season_metadata_map = self.get_season_metadata_map(include_empty=True)
+        season_metadata_map = self.get_season_metadata_map(include_empty=True) if seasons is None else {s.season: s for s in seasons}
         season_history_map = {}
         if user_history:
             season_history_map = {
@@ -972,8 +1002,8 @@ class Movie(db.Model):
             })
         return state
 
-    def get_metadata_diagnostics(self):
-        resources = self.resources.all()
+    def get_metadata_diagnostics(self, resources=None, seasons=None):
+        resources = self.resources.all() if resources is None else resources
         season_resource_count = 0
         standalone_resource_count = 0
         edited_resource_count = 0
@@ -1003,7 +1033,7 @@ class Movie(db.Model):
                 nfo_candidate_resource_count += 1
 
         metadata_lock = self.get_locked_fields()
-        season_metadata_items = [item for item in self.season_metadata.all() if not item.is_empty()]
+        season_metadata_items = [item for item in (self.season_metadata.all() if seasons is None else seasons) if not item.is_empty()]
         season_episode_counts = {}
         for item in season_metadata_items:
             expected_count = item.aired_episode_count if item.aired_episode_count is not None else item.episode_count
@@ -1100,8 +1130,8 @@ class Movie(db.Model):
 
         return issues
 
-    def get_metadata_snapshot(self):
-        diagnostics = self.get_metadata_diagnostics()
+    def get_metadata_snapshot(self, resources=None, seasons=None):
+        diagnostics = self.get_metadata_diagnostics(resources, seasons)
         base_state = self.get_metadata_ui_state()
         issues = self.get_metadata_issues(state=base_state, diagnostics=diagnostics)
         state = {
@@ -1262,14 +1292,15 @@ class Movie(db.Model):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
-    def to_simple_dict(self, user_history=None, include_season_cards=True):
-        resources = self.resources.all()
+    def to_simple_dict(self, user_history=None, include_season_cards=True, *, resources=None, seasons=None, snapshot=None):
+        resources = self.resources.all() if resources is None else resources
+        seasons = self.season_metadata.all() if seasons is None else seasons
         # 聚合该电影所在的存储源 ID
         source_ids = list(set([r.source_id for r in resources if r.source_id]))
-        snapshot = self.get_metadata_snapshot()
+        snapshot = snapshot or self.get_metadata_snapshot(resources, seasons)
         public_categories = normalize_genres(self.category or [])
         if include_season_cards:
-            season_cards = self.get_season_cards(user_history=user_history, resources=resources)
+            season_cards = self.get_season_cards(user_history=user_history, resources=resources, seasons=seasons)
             season_count = len(season_cards)
         else:
             season_cards = []
@@ -1333,8 +1364,10 @@ class Movie(db.Model):
         }
 
     def to_detail_dict(self, user_history=None):
-        simple = self.to_simple_dict(user_history=user_history)
-        snapshot = self.get_metadata_snapshot()
+        resources = self.resources.all()
+        seasons = self.season_metadata.all()
+        snapshot = self.get_metadata_snapshot(resources, seasons)
+        simple = self.to_simple_dict(user_history=user_history, resources=resources, seasons=seasons, snapshot=snapshot)
         backdrop_asset_urls = movie_image_asset_urls(self, "backdrop")
         detailed = {
             "original_title": self.original_title,
@@ -2260,7 +2293,7 @@ class MediaResource(db.Model):
             "technical": self._build_resource_technical_info(media_features, media_profile),
         }
 
-    def to_dict(self, include_subtitle_discovery=False):
+    def to_dict(self, include_subtitle_discovery=False, *, bound_rows=None, subtitle_settings=None):
         """返回资源详情；只输出当前 API 结构，不再携带旧兼容字段。"""
         specs = self.tech_specs if self.tech_specs else {}
         metadata_trace = specs.get('metadata_trace', {}) if isinstance(specs, dict) else {}
@@ -2338,12 +2371,12 @@ class MediaResource(db.Model):
             "has_inferred_season": self.season is not None,
         }
 
-        subtitle_payload = discover_resource_subtitles(self) if include_subtitle_discovery else None
+        subtitle_payload = discover_resource_subtitles(self, bound_rows) if include_subtitle_discovery else None
 
         return {
             "id": self.id,
             "resource_info": resource_info,
-            "playback": build_resource_playback(self, resource_info=resource_info, subtitles=subtitle_payload),
+            "playback": build_resource_playback(self, resource_info=resource_info, subtitles=subtitle_payload, subtitle_settings=subtitle_settings),
             "metadata": {
                 "trace": metadata_trace,
                 "analysis": analysis,

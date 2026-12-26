@@ -84,6 +84,7 @@ def _notify_audio_transcode_history_heartbeat(resource_id, payload):
     touched = record_audio_transcode_history_heartbeat(
         resource_id,
         session_id=session_id,
+        owner_user_id=current_user_id_for_personal_data(),
         inactive_timeout_seconds=current_app.config.get(
             "FFMPEG_AUDIO_TRANSCODE_HISTORY_TIMEOUT_SECONDS",
             DEFAULT_AUDIO_TRANSCODE_HISTORY_TIMEOUT_SECONDS,

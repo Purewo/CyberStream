@@ -1,15 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { Zap, X, MapPin, Search, Folder, ChevronRight, Loader2, FolderSearch, Settings2 } from 'lucide-react';
 import { storageService, movieService } from '../api';
+import type { AuthStatus } from '../api/auth';
+import { shouldRunAdminTmdbPrecheck } from './accountAccess';
 import { toast } from '../utils';
 
 interface ScanSourceModalProps {
   sourceId: number;
   sourceName: string;
+  authStatus?: AuthStatus | null;
   onClose: () => void;
 }
 
-export const ScanSourceModal: React.FC<ScanSourceModalProps> = ({ sourceId, sourceName, onClose }) => {
+export const ScanSourceModal: React.FC<ScanSourceModalProps> = ({ sourceId, sourceName, authStatus = null, onClose }) => {
   const [targetPath, setTargetPath] = useState('');
   const [scrapeEnabled, setScrapeEnabled] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
@@ -84,8 +87,8 @@ export const ScanSourceModal: React.FC<ScanSourceModalProps> = ({ sourceId, sour
   };
 
   const handleScan = async () => {
-    // 用户开了刮削但 TMDB 还没配 → 拦下来。关掉刮削是合法路径，不拦。
-    if (scrapeEnabled) {
+    // 管理员开了刮削但 TMDB 还没配 → 拦下来。普通用户无权访问 /v1/system/tmdb-config，直接放行由后端按系统配置处理。
+    if (scrapeEnabled && shouldRunAdminTmdbPrecheck(authStatus)) {
       try {
         const { systemService } = await import('../api');
         const cfg = await systemService.getTmdbConfig();

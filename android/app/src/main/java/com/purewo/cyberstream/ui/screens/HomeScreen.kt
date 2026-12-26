@@ -204,7 +204,9 @@ fun HomeScreen(actions: CyberActions, playback: PlaybackViewModel) {
                         )
                     }
                     data != null && data.hero == null && data.sections.isEmpty() -> item("empty") {
-                        MessageBox("影库还没有内容", detail = "请先在网页端接入存储并完成入库，再下拉刷新。")
+                        MessageBox(
+                            "影库还没有内容", detail = "添加网盘并扫描存放影片的目录，完成后下拉刷新。", action = "添加资源库", onAction = actions::storage,
+                        )
                     }
                 }
             }

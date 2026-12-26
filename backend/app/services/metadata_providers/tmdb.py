@@ -24,7 +24,9 @@ class TmdbMetadataProvider(MetadataProviderBase):
             tmdb_id = self.tmdb_cache[cache_key]
             matched_from = 'memory_cache'
         else:
-            db_match = db.get_movie_by_title_year(context.title, context.year, media_type_hint)
+            db_match = None
+            if not context.personal_scan:
+                db_match = db.get_movie_by_title_year(context.title, context.year, media_type_hint)
             if db_match:
                 tmdb_id = db_match['tmdb_id']
                 matched_from = 'database'

@@ -1,5 +1,6 @@
 package com.purewo.cyberstream.download
 
+import okio.ByteString.Companion.encodeUtf8
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.Resource
 import com.purewo.cyberstream.data.array
@@ -114,8 +115,11 @@ class LocalCopy(val item: DownloadItem, val video: File, val subtitles: JSONArra
  * 每个任务一个目录：task.json 保存任务信息，parts.json 保存断点，另有视频和 subs/ 字幕。
  * 没有单独的总索引，删除目录即彻底清除该任务。
  */
-internal class DownloadStore(private val root: File) {
-    fun directory(id: String) = File(root, id.replace(Regex("[^A-Za-z0-9_-]"), "_"))
+internal class DownloadStore(private val root: File, val owner: String? = null) {
+    /** 目录名带归属后缀，不同账号下载同一片源互不影响。旧版本的目录没有后缀。 */
+    private val suffix = owner?.let { "@" + it.encodeUtf8().sha256().hex().take(16) }.orEmpty()
+
+    fun directory(id: String) = File(root, id.replace(Regex("[^A-Za-z0-9_-]"), "_") + suffix)
     fun part(id: String) = File(directory(id), "video.part")
     fun checkpoint(id: String) = File(directory(id), "parts.json")
     fun subtitles(id: String) = File(directory(id), "subs")
@@ -129,7 +133,7 @@ internal class DownloadStore(private val root: File) {
     fun delete(id: String): Boolean = directory(id).let { !it.exists() || it.deleteRecursively() }
 
     /** 读取全部任务。下载中被系统结束的任务恢复为排队，等待重新连接后续传。 */
-    fun load(): List<DownloadItem> = root.listFiles().orEmpty().filter(File::isDirectory).mapNotNull { directory ->
+    fun load(): List<DownloadItem> = root.listFiles().orEmpty().filter { it.isDirectory && owns(it) }.mapNotNull { directory ->
         val item = runCatching { DownloadItem.fromJson(JSONObject(File(directory, TASK).readText())) }.getOrNull()
         if (item == null || directory(item.id) != directory) {
             // 任务信息损坏后无法续传或播放，保留只会占用空间。
@@ -138,6 +142,17 @@ internal class DownloadStore(private val root: File) {
         }
         restore(item)
     }.sortedBy { it.createdAt }
+
+    private fun owns(directory: File) = if (suffix.isEmpty()) '@' !in directory.name else directory.name.endsWith(suffix)
+
+    /** 把旧版本没有归属的下载划给当前账号。 */
+    fun adoptLegacy() {
+        if (suffix.isEmpty()) return
+        root.listFiles().orEmpty().filter { it.isDirectory && '@' !in it.name }.forEach { legacy ->
+            val target = File(root, legacy.name + suffix)
+            if (!target.exists()) legacy.renameTo(target)
+        }
+    }
 
     private fun restore(item: DownloadItem): DownloadItem {
         if (item.completed) {

@@ -31,7 +31,21 @@ import { ReviewWorkbench } from "./ReviewWorkbench";
 import { ScanSourceModal } from "./ScanSourceModal";
 import { AddStorageSourceModal } from "./AddStorageSourceModal";
 import { HomepageEditor } from "./HomepageEditor";
+import { PasswordSettings } from "./PasswordSettings";
 import { McpSettingsPanel } from "./McpSettingsPanel";
+import { LibraryShareModal } from "./LibraryShareModal";
+import {
+  buildLibrarySlug,
+  canManageLibrary,
+  canShareLibrary,
+  getVisibleProfileTabs,
+  isAdminAccount,
+  isNormalUserAccount,
+  isOwnedLibrary,
+  isSharedWithMeLibrary,
+  resolveProfileTab,
+  shouldRunAdminTmdbPrecheck,
+} from "./accountAccess";
 
 const ACHIEVEMENT_ICONS: Record<string, LucideIcon> = {
   Trophy, User, Shield, Lock, Zap, Clock, Database,
@@ -103,6 +117,7 @@ import {
   Laptop,
   LogOut,
   KeyRound,
+  Share2,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
@@ -1728,11 +1743,21 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onLoggedOut,
   authStatus = null,
 }) => {
-  const [activeTab, setActiveTab] = useState(initialTab);
+  const isAdmin = isAdminAccount(authStatus);
+  const isNormalUser = isNormalUserAccount(authStatus);
+  const platformKind = platform().kind;
+  const visibleTabIds = getVisibleProfileTabs(authStatus, platformKind);
+  const canChangePassword = visibleTabIds.includes('PASSWORD');
+  const [activeTab, setActiveTab] = useState<string>(() => resolveProfileTab(initialTab, authStatus, platformKind));
+  const [sharingLibrary, setSharingLibrary] = useState<Library | null>(null);
 
   useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
+    setActiveTab(resolveProfileTab(initialTab, authStatus, platformKind));
+  }, [initialTab, authStatus, platformKind]);
+
+  useEffect(() => {
+    setActiveTab((prev) => resolveProfileTab(prev, authStatus, platformKind));
+  }, [authStatus, platformKind]);
 
   const [scanningSource, setScanningSource] = useState<{ id: number; name: string } | null>(null);
   // 删除存储源时弹的 PIN 输入框：保险柜 PIN 校验失败 / 非空依赖时触发。
@@ -2202,6 +2227,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       import("../types").LibrarySourceBinding[]
     > = {};
     for (const lib of libraries) {
+      if (!canManageLibrary(lib, authStatus)) {
+        newBindings[lib.id] = [];
+        continue;
+      }
       const sources = await libraryService.getLibrarySources(lib.id);
       newBindings[lib.id] = sources;
     }
@@ -2442,10 +2471,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     }
   };
 
-  // 扫描前的 TMDB token 守门员：未配置就拦下来引导去「系统配置」，
-  // 不然 scanner 会以原始文件名建条目，关键词撞库刮到错电影 —— 完整版
-  // 全新装机的小白几乎必踩。已配置时静默放行。
+  // 扫描前的 TMDB token 守门员：仅管理员执行。普通用户无权访问 /v1/system/tmdb-config，
+  // 直接放行由后端按系统已配置的 TMDB 状态执行刮削。
   const ensureTmdbConfiguredBeforeScan = async (proceed: () => void) => {
+    if (!shouldRunAdminTmdbPrecheck(authStatus)) {
+      proceed();
+      return;
+    }
     try {
       const { systemService } = await import("../api");
       const cfg = await systemService.getTmdbConfig();
@@ -2555,14 +2587,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       toast.warning("请填写专辑名称");
       return;
     }
-    const slug = newLibraryName.toLowerCase().replace(/\s+/g, "-");
+    const slug = buildLibrarySlug(newLibraryName, authStatus);
     const { libraryService } = await import("../api");
-    const id = await libraryService.createLibrary(
-      newLibraryName,
+    const res = await libraryService.createLibraryWithResult(
+      newLibraryName.trim(),
       slug,
-      newLibraryDescription,
+      newLibraryDescription.trim() || undefined,
     );
-    if (id !== null) {
+    if (res.ok && typeof res.id === "number") {
       toast.success("专辑创建成功！");
       setIsAddingLibrary(false);
       setNewLibraryName("");
@@ -2575,7 +2607,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         unlockBehaviorAchievement('librarian');
       }
     } else {
-      toast.error("创建失败，请检查填写信息与服务端状态。");
+      toast.error(res.msg || "创建失败，请检查填写信息与服务端状态。");
     }
   };
 
@@ -2714,15 +2746,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       网络骇客_ID
                     </div>
                     <div className="text-2xl font-['Rajdhani'] font-bold text-white">
-                      V_077
+                      {authStatus?.user?.display_name || authStatus?.user?.username || "V_077"}
                     </div>
                     <div className="flex items-center gap-2 mt-1">
                       {" "}
                       <span className="px-2 py-0.5 bg-secondary/20 text-secondary text-xs border border-secondary/30">
-                        等级 50
+                        {authStatus?.user_management_enabled
+                          ? (isAdmin ? "管理员" : "个人用户")
+                          : "等级 50"}
                       </span>{" "}
                       <span className="px-2 py-0.5 bg-accent/20 text-accent text-xs border border-accent/30">
-                        传奇
+                        {authStatus?.user?.username ? `@${authStatus.user.username}` : "传奇"}
                       </span>{" "}
                     </div>
                   </div>
@@ -2809,11 +2843,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
         );
       case "REVIEW":
-        return (
+        return isAdmin ? (
           <div className="animate-in slide-in-from-right-4 fade-in duration-300 -mt-24 -mx-4 md:-mx-12">
             <ReviewWorkbench onMovieSelect={onMovieSelect} onEditMetadata={onEditMetadata} />
           </div>
-        );
+        ) : null;
+      case "PASSWORD":
+        return canChangePassword ? <PasswordSettings key={authStatus.user?.id} /> : null;
       case "ACCOUNT":
         return (
           <AccountSettings
@@ -3243,7 +3279,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <Plus size={20} />
                 </div>
                 <span className="font-['Orbitron'] text-xs tracking-widest text-gray-400 group-hover:text-primary transition-colors">
-                  添加全新专辑
+                  {isNormalUser ? "接入个人网盘" : "接入新链路"}
                 </span>
               </button>
             </div>
@@ -3252,7 +3288,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       case "APPEARANCE":
         return (
           <div className="space-y-8 animate-in slide-in-from-right-4 fade-in duration-300 max-w-3xl">
-            <HomepageEditor />
+            {isAdmin && <HomepageEditor />}
             <PersonalPreferencesCard
               settings={settings}
               setSettings={setSettings}
@@ -3336,13 +3372,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
         );
       case "SYSTEM":
-        return (
+        return (isAdmin || platformKind === 'pc') ? (
           <div className="space-y-8 animate-in slide-in-from-right-4 fade-in duration-300 max-w-2xl">
             <BackendServerCard />
             <ProxySettingsCard />
-            <TmdbSettingsCard />
+            {isAdmin && <TmdbSettingsCard />}
           </div>
-        );
+        ) : null;
       case "ABOUT":
         return (
           <div className="space-y-8 animate-in slide-in-from-right-4 fade-in duration-300 max-w-2xl">
@@ -3372,6 +3408,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               {libraries && libraries.length > 0 ? (
                 libraries.map((lib) => {
                   const backdrop = libraryBackdrops[lib.id];
+                  const manageable = canManageLibrary(lib, authStatus);
+                  const shareable = canShareLibrary(lib, authStatus);
+                  const sharedToMe = isSharedWithMeLibrary(lib, authStatus);
+                  const ownedByMe = isOwnedLibrary(lib, authStatus);
                   return (
                   <div
                     key={lib.id}
@@ -3392,64 +3432,101 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       </>
                     )}
                     <div className="relative z-10">
-                    <div className="flex justify-between items-start mb-4">
-                      <h4 className="font-['Orbitron'] font-bold text-white text-lg">
-                        {lib.name}
-                      </h4>
-                      <div className="flex items-center gap-1">
-                        <button
-                          onClick={() => handleRefreshLibrary(lib.id, lib.name)}
-                          disabled={refreshingLibraryId === lib.id}
-                          className="text-white/30 hover:text-emerald-400 hover:bg-emerald-400/10 p-1.5 rounded transition-all border border-transparent hover:border-emerald-400/30 disabled:opacity-100 disabled:text-emerald-400 disabled:cursor-wait"
-                          title="刷新该库下所有绑定目录缓存"
-                        >
-                          <RefreshCw
-                            size={14}
-                            className={refreshingLibraryId === lib.id ? 'animate-spin' : ''}
-                          />
-                        </button>
-                        <button
-                          onClick={() => handleDeleteLibrary(lib.id)}
-                          className="text-white/30 hover:text-red-500 hover:bg-red-500/10 p-1.5 rounded transition-all border border-transparent hover:border-red-500/30"
-                          title="删除专辑（不影响存储资源）"
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                    <div className="flex justify-between items-start mb-4 gap-2">
+                      <div className="min-w-0">
+                        <h4 className="font-['Orbitron'] font-bold text-white text-lg truncate">
+                          {lib.name}
+                        </h4>
+                        {authStatus?.user_management_enabled && (
+                          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                            {sharedToMe ? (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded border border-blue-500/35 bg-blue-500/10 text-blue-300 font-['Rajdhani']">
+                                {lib.shared_by_username ? `来自 ${lib.shared_by_username} 共享` : '他人共享 · 只读'}
+                              </span>
+                            ) : ownedByMe && isNormalUser ? (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded border border-primary/35 bg-primary/10 text-primary font-['Rajdhani']">
+                                我的个人库
+                              </span>
+                            ) : isAdmin && lib.owner_user_id == null ? (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded border border-white/15 bg-white/5 text-gray-400 font-['Rajdhani']">
+                                系统库
+                              </span>
+                            ) : null}
+                          </div>
+                        )}
                       </div>
+                      {manageable && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => handleRefreshLibrary(lib.id, lib.name)}
+                            disabled={refreshingLibraryId === lib.id}
+                            className="text-white/30 hover:text-emerald-400 hover:bg-emerald-400/10 p-1.5 rounded transition-all border border-transparent hover:border-emerald-400/30 disabled:opacity-100 disabled:text-emerald-400 disabled:cursor-wait"
+                            title="刷新该库下所有绑定目录缓存"
+                          >
+                            <RefreshCw
+                              size={14}
+                              className={refreshingLibraryId === lib.id ? 'animate-spin' : ''}
+                            />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteLibrary(lib.id)}
+                            className="text-white/30 hover:text-red-500 hover:bg-red-500/10 p-1.5 rounded transition-all border border-transparent hover:border-red-500/30"
+                            title="删除专辑（不影响存储资源）"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <p className="text-sm text-gray-400 mb-4">
                       {lib.description || "无描述 / No description."}
                     </p>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => {
-                          setEditingLibraryId(lib.id);
-                          setEditingLibraryName(lib.name);
-                          setEditingLibraryDescription(lib.description || "");
-                        }}
-                        className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-amber-400/50 text-amber-400/70 hover:text-amber-300 hover:bg-amber-400/10 hover:shadow-[0_0_15px_rgba(251,191,36,0.4)] transition-all duration-300 group/btn"
-                        title="编辑设置"
-                        aria-label="编辑设置"
-                      >
-                        <Settings size={14} className="group-hover/btn:scale-110 group-hover/btn:rotate-45 transition-transform" />
-                      </button>
-                      <button
-                        onClick={() => handleOpenBinding(lib.id)}
-                        className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-fuchsia-500/50 text-fuchsia-500/70 hover:text-fuchsia-400 hover:bg-fuchsia-500/10 hover:shadow-[0_0_15px_rgba(217,70,239,0.4)] transition-all duration-300 group/btn"
-                        title="绑定目录"
-                        aria-label="绑定目录"
-                      >
-                        <FolderTree size={14} className="group-hover/btn:scale-110 transition-transform" />
-                      </button>
-                      <button
-                        onClick={() => handleScanLibrary(lib.id, lib.name)}
-                        className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-cyan-500/50 text-cyan-500/70 hover:text-cyan-400 hover:bg-cyan-500/10 hover:shadow-[0_0_15px_rgba(6,182,212,0.4)] transition-all duration-300 group/btn"
-                        title="扫描刮削（扫描并刮削该专辑已绑定的所有目录）"
-                        aria-label="扫描刮削"
-                      >
-                        <Zap size={14} className="group-hover/btn:scale-110 transition-transform" />
-                      </button>
-                    </div>
+                    {manageable ? (
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => {
+                            setEditingLibraryId(lib.id);
+                            setEditingLibraryName(lib.name);
+                            setEditingLibraryDescription(lib.description || "");
+                          }}
+                          className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-amber-400/50 text-amber-400/70 hover:text-amber-300 hover:bg-amber-400/10 hover:shadow-[0_0_15px_rgba(251,191,36,0.4)] transition-all duration-300 group/btn"
+                          title="编辑设置"
+                          aria-label="编辑设置"
+                        >
+                          <Settings size={14} className="group-hover/btn:scale-110 group-hover/btn:rotate-45 transition-transform" />
+                        </button>
+                        <button
+                          onClick={() => handleOpenBinding(lib.id)}
+                          className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-fuchsia-500/50 text-fuchsia-500/70 hover:text-fuchsia-400 hover:bg-fuchsia-500/10 hover:shadow-[0_0_15px_rgba(217,70,239,0.4)] transition-all duration-300 group/btn"
+                          title="绑定目录"
+                          aria-label="绑定目录"
+                        >
+                          <FolderTree size={14} className="group-hover/btn:scale-110 transition-transform" />
+                        </button>
+                        <button
+                          onClick={() => handleScanLibrary(lib.id, lib.name)}
+                          className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-cyan-500/50 text-cyan-500/70 hover:text-cyan-400 hover:bg-cyan-500/10 hover:shadow-[0_0_15px_rgba(6,182,212,0.4)] transition-all duration-300 group/btn"
+                          title="扫描刮削（扫描并刮削该专辑已绑定的所有目录）"
+                          aria-label="扫描刮削"
+                        >
+                          <Zap size={14} className="group-hover/btn:scale-110 transition-transform" />
+                        </button>
+                        {shareable && (
+                          <button
+                            onClick={() => setSharingLibrary(lib)}
+                            className="w-8 h-8 flex items-center justify-center rounded-lg bg-black/50 border border-white/5 hover:border-blue-400/50 text-blue-400/80 hover:text-blue-300 hover:bg-blue-400/10 hover:shadow-[0_0_15px_rgba(96,165,250,0.4)] transition-all duration-300 group/btn"
+                            title="共享管理（显式共享或撤销其他用户的只读访问）"
+                            aria-label="共享管理"
+                          >
+                            <Share2 size={14} className="group-hover/btn:scale-110 transition-transform" />
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-gray-500 font-['Rajdhani']">
+                        只读共享专辑，可在「专辑」页直接浏览和播放。
+                      </div>
+                    )}
                     {libraryBindings[lib.id] &&
                       libraryBindings[lib.id].length > 0 && (
                         <div className="mt-4 pt-4 border-t border-white/5">
@@ -3534,6 +3611,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             { id: "APPEARANCE", icon: <Palette size={18} />, label: "主页设置" },
             { id: "IDENTITY", icon: <User size={18} />, label: "身份信息" },
             { id: "ACCOUNT", icon: <KeyRound size={18} />, label: "账号管理" },
+            ...(canChangePassword ? [{ id: "PASSWORD", icon: <Lock size={18} />, label: "修改密码" }] : []),
             { id: "MCP", icon: <Cpu size={18} />, label: "MCP 服务" },
             { id: "VAULT", icon: <Shield size={18} />, label: "数据保险库" },
             { id: "MEDALS", icon: <Trophy size={18} />, label: "成就奖章" },
@@ -3545,10 +3623,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             {
               id: "RESOURCES",
               icon: <HardDrive size={18} />,
-              label: "存储资源池",
+              label: isNormalUser ? "个人网盘" : "存储资源池",
             },
-            { id: "REVIEW", icon: <Check size={18} />, label: "审查工作台" },
-            { id: "SYSTEM", icon: <Settings2 size={18} />, label: "系统配置" },
+            ...(isAdmin ? [{ id: "REVIEW", icon: <Check size={18} />, label: "审查工作台" }] : []),
+            ...((isAdmin || platformKind === 'pc') ? [{ id: "SYSTEM", icon: <Settings2 size={18} />, label: "系统配置" }] : []),
             { id: "ABOUT", icon: <Info size={18} />, label: "关于" },
           ].map((item) => (
             <button
@@ -4060,6 +4138,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       {isAddingResource && (
         <AddStorageSourceModal
           providerTypes={providerTypes}
+          authStatus={authStatus}
           onClose={async () => {
              // 关弹窗即和后端对账：start 一旦调用后端就建了 source 行（挂失败也留
              // 一条 offline/error），失败终态不会走 onSuccess，靠这里把失败的挂载
@@ -4078,7 +4157,18 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         <ScanSourceModal
           sourceId={scanningSource.id}
           sourceName={scanningSource.name}
+          authStatus={authStatus}
           onClose={() => setScanningSource(null)}
+        />
+      )}
+
+      {sharingLibrary && (
+        <LibraryShareModal
+          library={sharingLibrary}
+          onClose={() => setSharingLibrary(null)}
+          onChanged={() => {
+            void onRefreshLibraries();
+          }}
         />
       )}
 

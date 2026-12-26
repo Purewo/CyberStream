@@ -2,7 +2,7 @@
 
 `GET /api/v1/mcp/me` 返回 `scope_version: 1`、当前账号可选的 `available_scopes`，以及已有密钥的 `token.scopes` 和 `token.legacy`。未签发时 `token` 为 `null`。前端可用 `scope_version` 判断服务端是否支持按密钥限权。
 
-`POST /api/v1/mcp/me/token` 传入 `scopes` 时，在一次请求中启用个人 MCP、签发密钥并保存所选权限。修改权限时重新签发，旧密钥和它的 MCP 会话随即失效。空数组签发无工具权限的密钥。重复、未知权限或错误字段类型返回 400，申请当前账号无权选择的权限返回 403。
+`POST /api/v1/mcp/me/token` 传入 `scopes` 时，在一次请求中启用个人 MCP、签发密钥并保存所选权限。已有密钥调用此接口会轮换密钥并关闭旧连接。空数组签发无工具权限的密钥。重复、未知权限或错误字段类型返回 400，申请当前账号无权选择的权限返回 403。
 
 ```json
 {"scopes":["catalog_read","history_sync"]}
@@ -13,8 +13,9 @@
 | `catalog_read` | 按账号片库可见性浏览影片、剧集、资源和播放信息。 |
 | `history_sync` | 读取、更新、删除或清空本人观看记录与进度。浏览结果中的个人进度也需要此权限。 |
 | `subtitle_access` | 搜索和预览在线字幕，读取与修改本人字幕偏好。播放器返回的个人字幕偏好也需要此权限。 |
-| `private_favorites` | 浏览和维护本人的私密收藏。签发时须先在当前浏览器会话解锁保险库。更换 PIN 后该密钥须重新签发才能继续访问收藏。 |
+| `private_favorites` | 浏览和维护本人的私密收藏。授予时须先在当前浏览器会话解锁保险库。更换 PIN 后可先保存移除此权限，再解锁并重新授予。 |
 | `resource_cleanup` | 多用户模式下可显式授予普通账号或管理员。通过 `resources_delete` 隐藏本人可见的资源索引。 |
+| `resource_path_migrate` | 可显式授予账号。两个路径迁移工具逐资源检查源、目标和目录管理权。 |
 | `library_manage` | 管理员显式授权。扫描片库、把影片加入或移出专辑、编辑和刮削元数据、管理共享字幕。新建和删除专辑、绑定目录不在此范围。 |
 | `user_manage` | 多用户模式下由管理员显式授权。查询账号与片库可见性、更新其他账号的片库规则。 |
 
@@ -30,13 +31,68 @@
 
 ## 旧密钥
 
-升级前已签发的个人密钥可继续使用，状态标记为 `token.legacy: true`。兼容范围为片库浏览、本人历史和字幕功能。有旧保险库授权的密钥还保留本人私密收藏权限。管理员旧密钥若需管理员范围，应显式选择权限并重新签发。服务器原有的共享管理员 API 凭证继续使用其原有工具权限。
+升级前已签发的个人密钥可继续使用，状态标记为 `token.legacy: true`。兼容范围为片库浏览、本人历史和字幕功能。有旧保险库授权的密钥还保留本人私密收藏权限。首次保存有变动的权限时，将兼容范围转为明确授权。服务器原有的共享管理员 API 凭证继续使用其原有工具权限。
 
 老客户端仍可先 `PATCH /api/v1/mcp/me` 启用，再以空请求或 `allow_vault` 签发。以旧格式轮换已明确授权的密钥时，沿用当前权限，传入 `allow_vault: false` 可移除私密收藏权限。增加权限须使用 `scopes`。
 
+## 修改已有密钥权限
+
+`GET /api/v1/mcp/me` 的 `token_scope_edit_supported` 为 `true` 时，账号面板可通过 `GET /api/v1/mcp/me/token/scopes` 读取当前密钥的可编辑权限。读取和保存均须本人登录 Cookie，禁用全站 MCP 或个人自助时返回 403。两种请求均不接受查询参数、共享管理员凭据或 MCP Bearer 密钥。
+
+`PATCH /api/v1/mcp/me/token/scopes` 须带 `Content-Type: application/json`、`X-Cyber-MCP-Scopes: 1` 和可信浏览器 Origin。可信来源包括服务端同源、配置的公开服务源和明确列出的 CORS 源。请求体传入当前全部勾选项及读取时的版本。
+
+```json
+{"scopes":["catalog_read","library_manage","resource_path_migrate"],"revision":"<GET 返回的 revision>"}
+```
+
+读取和保存均返回 `data.scopes`、`data.available_scopes`、不透明的 `data.revision` 和 `data.personal_status`。响应使用 `Cache-Control: no-store`，仅提供权限和掩码状态。保存保留密钥、加密副本、签发时间和已有 MCP 会话。当前不可选的已存权限和历史未知权限由服务端保留，客户端只提交可选项。新增私密收藏必须先解锁保险库。撤去收藏会清除该密钥的保险库授权。
+
+HTTP 409 / `40983` 表示编辑期间权限、当前密钥或可选范围已变化。重新 GET 后由用户确认保存。HTTP 403 / `40310` 表示权限超出当前角色范围，`40342` 表示须解锁保险库，`40385` 表示来源或请求头校验失败。本人无已签发密钥时返回 HTTP 404 / `40481`。
+
 ## 清理资源索引
 
-`resources_delete` 接受单个 `resource_id` 或包含 1–100 个 UUID 的 `resource_ids`。两个参数只能传一个，账号和操作范围由服务器决定。缺少写权限的密钥在工具列表看不到此工具，直接调用会被拒绝。现有密钥若需个人清理权限，请明确勾选 `resource_cleanup` 后重新签发。
+`resources_delete` 接受单个 `resource_id` 或包含 1–100 个 UUID 的 `resource_ids`。两个参数只能传一个，账号和操作范围由服务器决定。缺少写权限的密钥在工具列表看不到此工具，直接调用会被拒绝。现有密钥可在权限面板勾选并保存 `resource_cleanup`。
+
+## 小云资源路径迁移
+
+资源路径迁移权限默认关闭。本人在 MCP 服务面板为原密钥勾选并保存 `resource_path_migrate` 后，用同一密钥对 CyberStream MCP 上游发起 `tools/list`，可看到 `resources_path_migrate` 和 `resources_path_prefix_migrate`。现有协议会话可继续使用，服务端在每次请求读取当前授权。撤权提交后的新调用即时被拒绝。
+
+如果小云经服务中心接入，先确认小云配置指向同一 CyberStream 上游和原密钥。上游直接返回工具时，服务中心独立的工具白名单或发现缓存仍可能影响小云展示。先在服务中心刷新工具列表。客户端仅在初始化时发现工具，或既有会话已过期时，用原密钥重连。仓库只实现 CyberStream 上游，服务中心当前的配置、缓存行为和小云界面未在隔离环境中核实。
+
+单条工具 `resources_path_migrate` 对应 `POST /api/v1/resources/path-migrate`。小云的调用参数如下，实际执行时可省略 `dry_run` 或传 `false`。
+
+```json
+{
+  "name": "resources_path_migrate",
+  "arguments": {
+    "body": {
+      "resource_id": "00000000-0000-4000-8000-000000000001",
+      "new_path": "Films/示例影片.mkv",
+      "dry_run": true
+    }
+  }
+}
+```
+
+批量工具 `resources_path_prefix_migrate` 对应 `POST /api/v1/resources/path-prefix-migrate`。省略 `dry_run` 时预览。确认结果后，如需迁移，将同一请求的 `dry_run` 改为 `false`。
+
+```json
+{
+  "name": "resources_path_prefix_migrate",
+  "arguments": {
+    "body": {
+      "old_storage_source_id": 3,
+      "old_prefix": "Incoming",
+      "new_prefix": "Films",
+      "storage_source_id": 7
+    }
+  }
+}
+```
+
+REST 请求体与示例的 `arguments.body` 相同。路径相对各自的存储根目录。此例将源 3 的 `Incoming/Series/E01.mkv` 指向源 7 的 `Films/Series/E01.mkv`。省略 `storage_source_id` 时沿用原源。两端必须由同一账号所有，或同为无账号归属的全局源。普通账号只能在其已启用的自有片库授权目录内操作。管理员可管理自己的源和无账号归属的全局源。迁移必须保持动态片库归属集合一致。
+
+`check_exists` 默认启用。目标文件缺失或存储驱动无法验证时，该条记为失败。显式传 `false` 仍会验证管理权、路径边界、片库归属和位置冲突。执行会重新检查计划，避免写入规划期间已发生变化的记录。批量结果包含 `matched`、`migratable`、`succeeded`、`failed` 和 `skipped`，逐条返回原位置、新位置、`status` 和 `reason`。可执行记录在同一事务提交。重复请求中已处于目标位置的条目会跳过，资源 ID 与绑定数据继续用于播放和进度同步。
 
 ```json
 {"name":"resources_delete","arguments":{"resource_id":"00000000-0000-4000-8000-000000000001"}}

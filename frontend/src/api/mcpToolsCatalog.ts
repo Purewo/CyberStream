@@ -147,6 +147,8 @@ export const MCP_TOOLS_CATALOG: McpToolCatalogItem[] = [
   { name: 'movie_resources_sync', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '同步并重算指定影视关联的资源信息' },
   { name: 'movie_resources_attach', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '将未归属或错配的资源重新挂载到指定影视' },
   { name: 'resources_delete', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '按资源 ID 单条或批量移除索引，保留影片和源文件' },
+  { name: 'resources_path_migrate', category: 'storage', access: 'user', readOnly: false, descriptionZh: '迁移单条资源的存储路径或存储源（支持 dry_run 预览，需授予资源路径迁移权限）' },
+  { name: 'resources_path_prefix_migrate', category: 'storage', access: 'user', readOnly: false, descriptionZh: '按目录前缀批量迁移资源路径或存储源（默认预览，dry_run=false 执行，需授予资源路径迁移权限）' },
   { name: 'resource_metadata_edit', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '编辑单个视频资源的季集号与分集元数据' },
   { name: 'resources_metadata_edit', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '批量编辑一部影视下多个资源的分集元数据' },
   { name: 'season_metadata_edit', category: 'metadata', access: 'admin', readOnly: false, descriptionZh: '编辑剧集指定季的标题、简介与海报信息' },
@@ -221,4 +223,63 @@ export function canAccessMcpTool(
 
 export function getAccessibleMcpTools(ctx: McpToolVisibilityContext): McpToolCatalogItem[] {
   return MCP_TOOLS_CATALOG.filter((tool) => canAccessMcpTool(tool, ctx));
+}
+
+/**
+ * 与后端 backend/app/services/mcp_tools.py 中 SCOPE_TOOLS 保持一致。
+ * 未在此表中的工具不对个人密钥开放（仅共享管理员 API 凭证可调用）。
+ */
+export const MCP_SCOPE_TOOL_NAMES: Record<string, readonly string[]> = {
+  catalog_read: [
+    'movies_search', 'movies_missing_episodes', 'movie_detail', 'movie_resources', 'movie_seasons',
+    'movie_recommendations', 'catalog_recommendations', 'catalog_featured', 'catalog_filters', 'homepage',
+    'libraries_list', 'library_detail', 'library_movies', 'library_featured', 'library_recommendations',
+    'library_filters', 'playback_info', 'playback_qualities',
+  ],
+  history_sync: ['history_list', 'history_report', 'history_delete', 'history_clear'],
+  subtitle_access: [
+    'subtitle_settings', 'subtitle_settings_update', 'subtitles_online_search', 'subtitles_online_preview',
+  ],
+  private_favorites: [
+    'favorites_library', 'favorites_library_movies', 'favorites_library_featured',
+    'favorites_library_recommendations', 'favorites_library_filters', 'favorites_list',
+    'favorite_get', 'favorite_add', 'favorite_remove',
+  ],
+  library_manage: [
+    'library_memberships', 'library_memberships_set', 'library_memberships_remove',
+    'library_scan', 'storage_scan', 'system_scan_status', 'system_scan',
+    'subtitles_online_bind', 'subtitles_upload', 'subtitle_set_default', 'subtitle_delete',
+    'metadata_overview', 'metadata_quality_summary', 'metadata_review_taxonomy', 'metadata_providers',
+    'metadata_work_items', 'metadata_episode_review', 'metadata_episode_diagnostics', 'metadata_pending_publish',
+    'metadata_pending_backfill', 'metadata_search', 'metadata_preview', 'metadata_match', 'metadata_refresh',
+    'metadata_rescrape', 'metadata_rescrape_batch', 'metadata_rescrape_plan', 'metadata_rescrape_job',
+    'movie_create_manual', 'movie_edit', 'movie_visibility', 'movie_resources_sync', 'movie_resources_attach',
+    'resources_delete', 'resource_metadata_edit', 'resources_metadata_edit', 'season_metadata_edit',
+  ],
+  user_manage: ['users_list', 'user_detail', 'user_visibility', 'user_library_rules_update'],
+  resource_cleanup: ['resources_delete'],
+  resource_path_migrate: ['resources_path_migrate', 'resources_path_prefix_migrate'],
+};
+
+const TOOL_REQUIRED_SCOPES = new Map<string, string[]>();
+for (const [scope, names] of Object.entries(MCP_SCOPE_TOOL_NAMES)) {
+  for (const name of names) {
+    const list = TOOL_REQUIRED_SCOPES.get(name) ?? [];
+    list.push(scope);
+    TOOL_REQUIRED_SCOPES.set(name, list);
+  }
+}
+
+export type McpToolGrantStatus = 'granted' | 'not_granted' | 'shared_admin_only';
+
+export function getMcpToolGrantStatus(
+  toolName: string,
+  grantedScopes: Iterable<string> | null | undefined,
+): McpToolGrantStatus {
+  const required = TOOL_REQUIRED_SCOPES.get(toolName);
+  if (!required || required.length === 0) {
+    return 'shared_admin_only';
+  }
+  const granted = new Set(grantedScopes ?? []);
+  return required.some((scope) => granted.has(scope)) ? 'granted' : 'not_granted';
 }

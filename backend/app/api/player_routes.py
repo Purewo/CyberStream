@@ -3,9 +3,9 @@ from urllib.parse import quote
 from flask import Blueprint, Response, current_app, redirect, request, send_file, stream_with_context
 
 from backend.app.api.helpers import get_json_object_payload
-from backend.app.extensions import db
 from backend.app.models import MediaResource
 from backend.app.providers.factory import provider_factory
+from backend.app.security import is_admin_request, is_user_management_enabled
 from backend.app.services.audio_transcode import (
     DEFAULT_AUDIO_TRANSCODE_MAX_CONCURRENT,
     DEFAULT_AUDIO_TRANSCODE_HISTORY_TIMEOUT_SECONDS,
@@ -42,7 +42,12 @@ from backend.app.services.playback import (
     build_external_playback_manifest,
     guess_video_mime_type,
 )
-from backend.app.services.cloud_transcode import CloudTranscodeError, build_streaming_qualities
+from backend.app.services.cloud_transcode import (
+    CloudTranscodeError,
+    build_streaming_qualities,
+    cloud_transcode_stream_url,
+)
+from backend.app.services.user_access import current_user_id_for_personal_data
 from backend.app.services.url_safety import UnsafePublicUrlError, validate_public_http_url
 from backend.app.services.subtitle_settings import (
     SubtitleSettingsError,
@@ -68,6 +73,26 @@ player_bp = Blueprint('player', __name__, url_prefix='/api/v1')
 _guess_video_mime_type = guess_video_mime_type
 
 
+def _get_playback_resource(resource_id):
+    # Execute a SELECT so the current request's catalogue scope and personal
+    # exclusions are applied even if the resource is already in the identity map.
+    return MediaResource.query.filter_by(id=str(resource_id)).first()
+
+
+def _can_modify_bound_subtitles(resource):
+    if not is_user_management_enabled() or is_admin_request():
+        return True
+    user_id = current_user_id_for_personal_data()
+    return bool(user_id and resource.source and resource.source.owner_user_id == user_id)
+
+
+@player_bp.after_request
+def _prevent_caching_authenticated_playback(response):
+    if is_user_management_enabled():
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 def _redirect_to_public_url(redirect_url, *, label, resource_id, unsafe_message):
     try:
         safe_url = validate_public_http_url(redirect_url)
@@ -80,7 +105,7 @@ def _redirect_to_public_url(redirect_url, *, label, resource_id, unsafe_message)
         )
         return Response(unsafe_message, status=502)
 
-    logger.info("%s redirect location=%s", label, safe_url[:50])
+    logger.info("%s redirect resource_id=%s", label, resource_id)
     return redirect(safe_url, code=302)
 
 
@@ -108,7 +133,7 @@ def _online_subtitle_search_keywords():
 
 @player_bp.route('/resources/<uuid:id>/subtitle-settings', methods=['GET'])
 def get_resource_subtitle_settings(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -117,7 +142,7 @@ def get_resource_subtitle_settings(id):
 
 @player_bp.route('/resources/<uuid:id>/subtitle-settings', methods=['PUT', 'PATCH'])
 def update_resource_subtitle_settings(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -252,7 +277,7 @@ def _stream_resource_subtitle(resource, subtitle_id):
 
 @player_bp.route('/resources/<uuid:id>/stream', methods=['GET'])
 def stream_resource(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         logger.warning("Stream resource not found id=%s", id)
         return Response("Resource not found", status=404)
@@ -315,7 +340,7 @@ def stream_resource(id):
 
 @player_bp.route('/resources/<uuid:id>/streaming-qualities', methods=['GET'])
 def get_resource_streaming_qualities(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -325,6 +350,12 @@ def get_resource_streaming_qualities(id):
             resource,
             selected_resolution=selected_resolution,
         )
+        if is_user_management_enabled() and not is_admin_request():
+            # Keep the legacy URL field pointed at a route that checks access
+            # again when the player opens the selected quality.
+            for item in [*data.get("items", []), data.get("selected_item")]:
+                if item and item.get("url"):
+                    item["url"] = cloud_transcode_stream_url(resource, item.get("resolution"))
         return api_response(data=data, msg="resource streaming qualities")
     except CloudTranscodeError as e:
         return api_error(code=e.code, msg=e.message, http_status=e.http_status)
@@ -335,7 +366,7 @@ def get_resource_streaming_qualities(id):
 
 @player_bp.route('/resources/<uuid:id>/stream-transcoded', methods=['GET'])
 def stream_resource_transcoded(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         logger.warning("Transcoded stream resource not found id=%s", id)
         return Response("Resource not found", status=404)
@@ -376,7 +407,7 @@ def stream_resource_transcoded(id):
 
 @player_bp.route('/resources/<uuid:id>/external-playback', methods=['GET'])
 def get_resource_external_playback(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -408,7 +439,7 @@ def get_resource_external_playback(id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/online/search', methods=['GET'])
 def search_resource_online_subtitles(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -430,7 +461,7 @@ def search_resource_online_subtitles(id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/online/download', methods=['POST'])
 def download_resource_online_subtitle(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
 
@@ -468,9 +499,11 @@ def download_resource_online_subtitle(id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/online/bind', methods=['POST'])
 def bind_resource_online_subtitle(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
+    if not _can_modify_bound_subtitles(resource):
+        return api_error(code=40321, msg="Only the storage owner can modify bound subtitles", http_status=403)
 
     payload = get_json_object_payload()
     candidate_id = payload.get("candidate_id") if isinstance(payload, dict) else None
@@ -496,9 +529,11 @@ def bind_resource_online_subtitle(id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/<subtitle_id>', methods=['DELETE'])
 def delete_resource_subtitle(id, subtitle_id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
+    if not _can_modify_bound_subtitles(resource):
+        return api_error(code=40321, msg="Only the storage owner can modify bound subtitles", http_status=403)
 
     try:
         data = delete_bound_resource_subtitle(resource, subtitle_id)
@@ -512,9 +547,11 @@ def delete_resource_subtitle(id, subtitle_id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/<subtitle_id>/default', methods=['POST'])
 def set_resource_default_subtitle(id, subtitle_id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
+    if not _can_modify_bound_subtitles(resource):
+        return api_error(code=40321, msg="Only the storage owner can modify bound subtitles", http_status=403)
 
     try:
         data = set_default_bound_resource_subtitle(resource, subtitle_id)
@@ -528,9 +565,11 @@ def set_resource_default_subtitle(id, subtitle_id):
 
 @player_bp.route('/resources/<uuid:id>/subtitles/upload', methods=['POST'])
 def upload_resource_subtitle_file(id):
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40403, msg="Resource not found", http_status=404)
+    if not _can_modify_bound_subtitles(resource):
+        return api_error(code=40321, msg="Only the storage owner can modify bound subtitles", http_status=403)
 
     file_storage = request.files.get("file") or request.files.get("subtitle")
     set_default = request.form.get("set_default", request.form.get("is_default", False))
@@ -553,7 +592,7 @@ def transcode_resource_audio(id):
     except AudioTranscodeError as e:
         return Response(str(e), status=e.status_code)
 
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         logger.warning("Audio transcode resource not found id=%s", id)
         return Response("Resource not found", status=404)
@@ -587,10 +626,11 @@ def transcode_resource_audio(id):
             options.format,
         )
         resource_id = str(id)
+        owner_user_id = current_user_id_for_personal_data()
         stream_key = (
-            build_audio_transcode_stream_key(resource_id, session_id)
+            build_audio_transcode_stream_key(resource_id, session_id, owner_user_id=owner_user_id)
             if session_id
-            else build_anonymous_audio_transcode_stream_key(resource_id)
+            else build_anonymous_audio_transcode_stream_key(resource_id, owner_user_id=owner_user_id)
         )
         if stream_key:
             # Seek replaces the current stream, but the same resource cache is
@@ -610,6 +650,7 @@ def transcode_resource_audio(id):
             options=options,
             input_url=input_url,
             stream_key=stream_key,
+            owner_user_id=owner_user_id,
         )
         stream = create_audio_transcode_stream(
             input_url,
@@ -618,6 +659,8 @@ def transcode_resource_audio(id):
             resource_id=resource_id,
             session_id=session_id,
             diagnostic_id=diagnostic_id,
+            owner_user_id=owner_user_id,
+            resource_location=(resource.source_id, resource.path),
             max_concurrent=current_app.config.get(
                 "FFMPEG_AUDIO_TRANSCODE_MAX_CONCURRENT",
                 DEFAULT_AUDIO_TRANSCODE_MAX_CONCURRENT,
@@ -690,6 +733,9 @@ def transcode_resource_audio(id):
 
 @player_bp.route('/resources/<uuid:id>/audio-transcode', methods=['DELETE'])
 def stop_resource_audio_transcode(id):
+    if not _get_playback_resource(id):
+        return api_error(code=40403, msg="Resource not found", http_status=404)
+
     try:
         session_id = parse_audio_transcode_session_id(request.args, request.headers)
     except AudioTranscodeError as e:
@@ -698,7 +744,9 @@ def stop_resource_audio_transcode(id):
         return Response("session_id is required", status=400)
 
     stopped = stop_active_audio_transcode_stream(
-        build_audio_transcode_stream_key(str(id), session_id)
+        build_audio_transcode_stream_key(
+            str(id), session_id, owner_user_id=current_user_id_for_personal_data(),
+        )
     )
     return api_response(
         data={
@@ -717,11 +765,13 @@ def get_resource_audio_transcode_diagnostics(id):
     except AudioTranscodeError as e:
         return Response(str(e), status=e.status_code)
 
-    resource = db.session.get(MediaResource, str(id))
+    resource = _get_playback_resource(id)
     if not resource:
         return api_error(code=40402, msg="Resource not found", http_status=404)
 
     return api_response(
-        data=get_audio_transcode_diagnostics(str(id), session_id=session_id),
+        data=get_audio_transcode_diagnostics(
+            str(id), session_id=session_id, owner_user_id=current_user_id_for_personal_data(),
+        ),
         msg="audio transcode diagnostics",
     )

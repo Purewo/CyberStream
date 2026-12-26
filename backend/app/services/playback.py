@@ -181,7 +181,7 @@ def _audio_web_decode_state(technical):
     }
 
 
-def _build_subtitle_playback(resource, subtitles):
+def _build_subtitle_playback(resource, subtitles, settings=None):
     if not isinstance(subtitles, dict):
         subtitles = {
             "supported": False,
@@ -207,17 +207,17 @@ def _build_subtitle_playback(resource, subtitles):
         "reason": None if items else subtitles.get("reason", "no_sidecar_subtitles_found"),
         "web_player_supported": bool(subtitles.get("web_player_supported")),
         "discovery": subtitles.get("discovery"),
-        **get_subtitle_settings_for_playback(resource),
+        **get_subtitle_settings_for_playback(resource, settings),
     }
     return subtitle_payload, subtitle_urls
 
 
-def build_resource_playback(resource, resource_info=None, ffmpeg_available=None, subtitles=None):
+def build_resource_playback(resource, resource_info=None, ffmpeg_available=None, subtitles=None, subtitle_settings=None):
     source_type, source_capabilities = _source_capabilities(resource)
     technical = (resource_info or {}).get("technical") or {}
     stream_url = _stream_url(resource)
     audio_transcode_endpoint = _audio_transcode_endpoint(resource)
-    subtitle_payload, subtitle_urls = _build_subtitle_playback(resource, subtitles)
+    subtitle_payload, subtitle_urls = _build_subtitle_playback(resource, subtitles, subtitle_settings)
     default_transcode_profile = get_audio_transcode_profile(DEFAULT_AUDIO_TRANSCODE_FORMAT)
     default_transcode_params = build_audio_transcode_url_params()
     default_transcode_query = "&".join(

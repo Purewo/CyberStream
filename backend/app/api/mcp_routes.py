@@ -26,6 +26,8 @@ from backend.app.services.mcp_service import (
     lock_access,
     revoke_token,
     scopes_available_to,
+    token_scope_revision,
+    update_token_scopes,
 )
 from backend.app.services.mcp_token_copy import TokenCopyKeyUnavailable, has_token_copy, recover_token_copy
 from backend.app.services.mcp_tools import TOOLS, can_call, describe_tool, invoke_tool, tool_error
@@ -68,7 +70,7 @@ def allowed_origin(*, management=False):
     return (management or mcp_loopback_host()) and origin == request.host_url.rstrip("/")
 
 
-def _allowed_copy_origin():
+def _trusted_management_origin():
     origin = request.headers.get("Origin")
     if not origin or not origin.startswith(("https://", "http://")):
         return False
@@ -135,6 +137,7 @@ def _personal_data(settings, access, user):
         **state,
         "scope_version": 1,
         "token_copy_supported": user is not None,
+        "token_scope_edit_supported": user is not None,
         "available_scopes": list(available),
         "global_enabled": settings.enabled,
         "allow_user_self_service": settings.allow_user_self_service,
@@ -278,7 +281,7 @@ def personal_token():
 
 @mcp_bp.post("/mcp/me/token/copy")
 def copy_personal_token():
-    if not _allowed_copy_origin() or request.headers.get("X-Cyber-MCP-Copy") != "1":
+    if not _trusted_management_origin() or request.headers.get("X-Cyber-MCP-Copy") != "1":
         return api_error(code=40385, msg="Explicit MCP copy request from a trusted origin required", http_status=403)
     if request.args or not request.is_json or request.get_json(silent=True) != {}:
         return api_error(code=40080, msg="Expected an empty JSON object and no query parameters")
@@ -300,6 +303,80 @@ def copy_personal_token():
     _personal_audit("mcp.token.copy", user)
     db.session.commit()
     return api_response(data=_token_data(token, api_url_for("mcp.transport")))
+
+
+@mcp_bp.route("/mcp/me/token/scopes", methods=["GET", "PATCH"])
+def personal_token_scopes():
+    editing = request.method == "PATCH"
+    if (
+        ((editing or "Origin" in request.headers) and not _trusted_management_origin())
+        or (editing and request.headers.get("X-Cyber-MCP-Scopes") != "1")
+    ):
+        return api_error(code=40385, msg="Trusted origin and explicit MCP permissions request required", http_status=403)
+    if request.args:
+        return api_error(code=40080, msg="No query parameters are accepted")
+
+    user = get_current_user()
+    if editing:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.keys() != {"scopes", "revision"}:
+            return api_error(code=40080, msg="Expected scopes and revision")
+        scopes, revision = payload["scopes"], payload["revision"]
+        if (
+            not isinstance(scopes, list) or len(scopes) > len(ALL_SCOPES)
+            or any(not isinstance(scope, str) or scope not in ALL_SCOPES for scope in scopes)
+            or len(set(scopes)) != len(scopes)
+            or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+        ):
+            return api_error(code=40080, msg="Expected distinct known scopes and a valid revision")
+
+        session_version = user.session_version
+        access = lock_access(user)
+        settings = get_config(lock=True)
+        user = db.session.get(User, user.id, with_for_update=True, populate_existing=True)
+        if user is None or not user.is_enabled or user.session_version != session_version:
+            return api_error(code=40100, msg="Personal account session required", http_status=401)
+    else:
+        settings, access = get_config(), get_access(user)
+
+    policy_error = _self_service_error(settings)
+    if policy_error:
+        return policy_error
+    if access is None or not access.token_hash:
+        return api_error(code=40481, msg="Personal MCP key not found", http_status=404)
+    available = scopes_available_to(user)
+    current = effective_scopes(access, available)
+    current_revision = token_scope_revision(access, available)
+
+    if editing:
+        if any(scope not in available for scope in scopes):
+            return api_error(code=40310, msg="Requested MCP scopes are not available for this account", http_status=403)
+        if revision != current_revision:
+            return api_error(code=40983, msg="MCP permissions changed. Reload before saving.", http_status=409)
+
+        vault_pin_version = None
+        if PRIVATE_FAVORITES in scopes:
+            vault_pin_version = access.vault_pin_version
+            if PRIVATE_FAVORITES not in current:
+                try:
+                    vault_pin_version = require_vault_unlocked().pin_changed_at
+                except VaultAccessError as exc:
+                    return api_error(code=exc.code, msg=exc.msg, http_status=exc.http_status)
+
+        if set(scopes) != set(current):
+            update_token_scopes(access, scopes, available, vault_pin_version)
+            current = effective_scopes(access, available)
+            current_revision = token_scope_revision(access, available)
+            _personal_audit("mcp.token.scopes.update", user, scopes=list(current))
+    data = {
+        "scopes": list(current),
+        "available_scopes": list(available),
+        "revision": current_revision,
+        "personal_status": _personal_data(settings, access, user),
+    }
+    if editing:
+        db.session.commit()
+    return api_response(data=data)
 
 
 @mcp_bp.route("/admin/mcp/config", methods=["GET", "PATCH"])
@@ -383,6 +460,20 @@ def _read_rpc_message():
     return json.loads(request.get_data().decode("utf-8"), parse_constant=_reject_nonfinite)
 
 
+def _is_migration_preview(message):
+    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return False
+    name = params.get("name")
+    if name not in ("resources_path_migrate", "resources_path_prefix_migrate"):
+        return False
+    arguments = params.get("arguments")
+    body = arguments.get("body") if isinstance(arguments, dict) else None
+    return isinstance(body, dict) and body.get("dry_run", name == "resources_path_prefix_migrate") is True
+
+
 def _list_tools(principal):
     spec = _load_openapi_contract() or {}
     return {"tools": [describe_tool(tool, spec, principal) for tool in TOOLS.values() if can_call(tool, principal)]}
@@ -417,7 +508,14 @@ def transport():
         return _transport_error(-32003, "MCP is disabled", 403)
     authorization = request.headers.get("Authorization", "")
     token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-    auth = authenticate_transport(token, settings)
+    message = None
+    parse_error = None
+    if token and request.method == "POST" and request.is_json:
+        try:
+            message = _read_rpc_message()
+        except (RequestEntityTooLarge, ValueError, RecursionError) as error:
+            parse_error = error
+    auth = authenticate_transport(token, settings, record_usage=not _is_migration_preview(message))
     if auth is None:
         return _transport_error(-32001, "Valid MCP Bearer authentication required", 401)
     principal, fingerprint = auth
@@ -445,11 +543,9 @@ def transport():
         return _transport_error(-32600, "Content-Type must be application/json", 415)
     if request.headers.get("Accept") and request.accept_mimetypes.quality("application/json") <= 0:
         return _transport_error(-32600, "Accept must allow application/json", 406)
-    try:
-        message = _read_rpc_message()
-    except RequestEntityTooLarge:
+    if isinstance(parse_error, RequestEntityTooLarge):
         return _transport_error(-32600, "MCP request exceeds the configured size limit", 413)
-    except (ValueError, RecursionError):
+    if parse_error is not None:
         return _rpc_error(-32700, "Parse error", status=400)
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         return _rpc_error(-32600, "Invalid JSON-RPC message", status=400)

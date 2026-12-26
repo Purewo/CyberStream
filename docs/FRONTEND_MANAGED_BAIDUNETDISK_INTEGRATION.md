@@ -4,7 +4,7 @@
 
 - 文档入口：`GET /api/v1/docs/frontend-managed-baidunetdisk`
 - OpenAPI：`GET /api/v1/openapi.json`
-- 公网基地址示例：`https://cyberstream.ma1.gameuniverse.top`
+- 公网基地址示例：`https://cyberstream.example`
 
 ## 1. 能力发现
 
@@ -66,7 +66,7 @@ Content-Type: application/json
     "authorization_url": "https://openapi.baidu.com/oauth/2.0/authorize?...",
     "callback_mode": "redirect",
     "requires_authorization_code": false,
-    "callback_url": "https://cyberstream.ma1.gameuniverse.top/api/v1/storage/managed/baidunetdisk/oauth/callback",
+    "callback_url": "https://cyberstream.example/api/v1/storage/managed/baidunetdisk/oauth/callback",
     "authorization_code_submit_url": null,
     "source": {
       "id": 12,
@@ -221,7 +221,7 @@ Content-Type: application/json
 {
   "callback_mode": "oob",
   "requires_authorization_code": true,
-  "authorization_code_submit_url": "https://cyberstream.ma1.gameuniverse.top/api/v1/storage/managed/baidunetdisk/oauth/complete"
+  "authorization_code_submit_url": "https://cyberstream.example/api/v1/storage/managed/baidunetdisk/oauth/complete"
 }
 ```
 
@@ -297,13 +297,13 @@ POST /api/v1/storage/sources/{source_id}/scan
 ```env
 CYBER_MANAGED_OPENLIST_BAIDUNETDISK_CLIENT_ID=...
 CYBER_MANAGED_OPENLIST_BAIDUNETDISK_CLIENT_SECRET=...
-CYBER_BACKEND_PUBLIC_BASE_URL=https://cyberstream.ma1.gameuniverse.top
+CYBER_BACKEND_PUBLIC_BASE_URL=https://cyberstream.example
 ```
 
 如果使用自有百度应用，百度开放平台里的回调地址必须配置为：
 
 ```text
-https://cyberstream.ma1.gameuniverse.top/api/v1/storage/managed/baidunetdisk/oauth/callback
+https://cyberstream.example/api/v1/storage/managed/baidunetdisk/oauth/callback
 ```
 
 ## 6. 错误

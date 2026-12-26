@@ -35,6 +35,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
     init {
         viewModelScope.launch {
             container.settings.load()
+            container.restoreDownloads()
             check()
         }
         viewModelScope.launch { container.unauthorized.collect { recheck() } }
@@ -50,19 +51,19 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
         val result = container.api.authStatus()
         if (current != probe) return
         when (result) {
-            is ApiResult.Ok -> admit(result.data)
+            is ApiResult.Ok -> admit(result.data, resumed = true)
             is ApiResult.Fail -> mutableGate.value = Gate.Failed(result.describe("无法确认登录状态"))
         }
     }
 
-    private fun admit(auth: AuthStatus) {
+    private fun admit(auth: AuthStatus, resumed: Boolean) {
         if (auth.needsLogin) {
             mutableGate.value = Gate.Login
             return
         }
         mutableLogin.value = LoginState()
         mutableGate.value = Gate.Ready(auth, "${++epoch}:${auth.userId}")
-        container.downloads.open()
+        container.signedIn(auth, resumed)
         viewModelScope.launch { container.history.refresh() }
     }
 
@@ -97,7 +98,7 @@ class AppViewModel(private val container: AppContainer) : ViewModel() {
                 is ApiResult.Ok -> {
                     container.resetPersonalData(clearCookies = false)
                     mutableLogin.value = LoginState()
-                    admit(result.data)
+                    admit(result.data, resumed = false)
                 }
                 is ApiResult.Fail -> when (result.status) {
                     401 -> mutableLogin.value = LoginState(error = "用户名或密码错误")

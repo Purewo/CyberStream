@@ -94,6 +94,15 @@ def clear_subtitle_discovery_cache():
     _DIRECTORY_CACHE.clear()
 
 
+def invalidate_subtitle_discovery_for_locations(locations):
+    """Call after commit with the old and new (source_id, media_path) pairs."""
+    directories = {(source_id, _directory_path(path)) for source_id, path in locations}
+    for key in _DIRECTORY_CACHE.copy():
+        source_id, _, directory = key
+        if (source_id, directory) in directories:
+            _DIRECTORY_CACHE.pop(key, None)
+
+
 def build_empty_subtitle_payload(reason="no_sidecar_subtitles_found"):
     return {
         "supported": False,
@@ -489,6 +498,10 @@ def _bound_subtitle_rows(resource):
         rows = relation.all() if hasattr(relation, "all") else list(relation)
     except Exception:
         return []
+    return _sort_bound_rows(rows)
+
+
+def _sort_bound_rows(rows):
     return sorted(
         rows,
         key=lambda item: (
@@ -757,9 +770,9 @@ def sync_bound_subtitle_to_cdn(resource, row, *, force=False) -> dict:
     return cdn
 
 
-def _discover_bound_subtitles(resource):
+def _discover_bound_subtitles(resource, rows=None):
     items = []
-    for row in _bound_subtitle_rows(resource):
+    for row in (_bound_subtitle_rows(resource) if rows is None else _sort_bound_rows(rows)):
         item = _build_bound_subtitle_item(resource, row)
         if not item:
             continue
@@ -802,14 +815,14 @@ def _build_subtitle_payload(sidecar_items, bound_items, reason=None, directory=N
     }
 
 
-def discover_resource_subtitles(resource):
-    bound_items = _discover_bound_subtitles(resource)
+def discover_resource_subtitles(resource, bound_rows=None):
+    bound_items = _discover_bound_subtitles(resource, bound_rows)
     source = getattr(resource, "source", None)
     if not source:
         return _build_subtitle_payload([], bound_items, reason="storage_source_missing")
 
     resource_path = _clean_relative_path(getattr(resource, "path", None))
-    resource_filename = getattr(resource, "filename", None) or _filename(resource_path)
+    resource_filename = _filename(resource_path)
     if not resource_path or not resource_filename:
         return _build_subtitle_payload([], bound_items, reason="resource_path_missing")
 

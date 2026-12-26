@@ -55,7 +55,7 @@ import com.purewo.cyberstream.ui.Artwork
 import com.purewo.cyberstream.ui.CyberActions
 import com.purewo.cyberstream.ui.FullRow
 import com.purewo.cyberstream.ui.LoadingBox
-import com.purewo.cyberstream.ui.LocalCanManage
+import com.purewo.cyberstream.ui.LocalAuth
 import com.purewo.cyberstream.ui.LocalWide
 import com.purewo.cyberstream.ui.MessageBox
 import com.purewo.cyberstream.ui.PageHeader
@@ -118,14 +118,14 @@ class AlbumsViewModel(private val container: AppContainer) : ViewModel() {
 fun AlbumsScreen(actions: CyberActions) {
     val viewModel = containerViewModel { AlbumsViewModel(it) }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val canManage = LocalCanManage.current
+    val auth = LocalAuth.current
     var creating by rememberSaveable { mutableStateOf(false) }
     if (creating) {
-        CreateLibraryDialog(onCreated = { creating = false; actions.pickMovies(it.id) }, onDismiss = { creating = false })
+        CreateLibraryDialog(onCreated = { creating = false; if (auth.canManage) actions.pickMovies(it.id) else actions.configureLibrary(it.id) }, onDismiss = { creating = false })
     }
     Column(Modifier.fillMaxSize()) {
         PageHeader("专辑") {
-            if (canManage) IconButton({ creating = true }) { Icon(Icons.Filled.Add, "新建专辑", tint = skin.textPrimary) }
+            if (auth.canOwn) IconButton({ creating = true }) { Icon(Icons.Filled.Add, "新建专辑", tint = skin.textPrimary) }
         }
         PullToRefreshBox(state.refreshing, { viewModel.load(refresh = true) }, Modifier.fillMaxSize()) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -139,7 +139,7 @@ fun AlbumsScreen(actions: CyberActions) {
                     items(state.items, key = { it.id }) { library ->
                         LaunchedEffect(library.id, state.items) { viewModel.loadCover(library.id) }
                         val covers = state.covers[library.id].orEmpty()
-                        val open = { actions.browse(library.name, libraryId = library.id) }
+                        val open = { actions.browse(library.name, libraryId = library.id, manage = auth.canManage(library)) }
                         if (wide) AlbumTile(library, covers, open) else AlbumCard(library, covers, open)
                     }
                     when {
@@ -148,8 +148,11 @@ fun AlbumsScreen(actions: CyberActions) {
                             MessageBox("专辑加载失败", detail = state.error, action = "重试") { viewModel.load() }
                         }
                         state.items.isEmpty() -> item("empty", FullRow) {
-                            if (canManage) MessageBox("还没有专辑", detail = "新建专辑，再从片库中挑选影片。", action = "新建专辑") { creating = true }
-                            else MessageBox("还没有专辑", detail = "专辑由管理员创建。")
+                            MessageBox(
+                                "还没有专辑",
+                                detail = if (auth.canManage) "新建专辑，再从片库中挑选影片。" else "新建专辑，再添加自己网盘中的目录。",
+                                action = "新建专辑", onAction = { creating = true },
+                            )
                         }
                     }
                 }

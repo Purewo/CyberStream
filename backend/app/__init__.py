@@ -1,3 +1,5 @@
+import gzip
+
 from flask import Flask, request
 from flask_cors import CORS
 from sqlalchemy import text
@@ -16,7 +18,7 @@ from backend.app.api.homepage_routes import homepage_bp
 from backend.app.api.auth_routes import auth_bp
 from backend.app.api.docs_routes import docs_bp
 from backend.app.api.mcp_routes import mcp_bp
-from backend.app.security import personal_resource_view_user_id, require_api_token
+from backend.app.security import is_user_management_enabled, personal_resource_view_user_id, require_api_token
 from backend.app.services.mcp_service import initialize_mcp_config
 from backend.app.services.users import bootstrap_admin
 
@@ -48,10 +50,31 @@ def create_app(config_overrides=None):
     app.config["PERMANENT_SESSION_LIFETIME"] = app.config.get("PERMANENT_SESSION_LIFETIME")
 
     @app.after_request
+    def compress_catalog(response):
+        if request.method != "GET" or request.endpoint not in {
+            "homepage.get_homepage", "library.list_movies", "library.get_movie_detail",
+            "library.get_movie_resources", "libraries.list_library_movies",
+        } or response.status_code != 200 or not response.is_json or response.is_streamed:
+            return response
+        response.vary.add("Accept-Encoding")
+        if ("Content-Encoding" not in response.headers and not response.cache_control.no_transform
+                and (response.content_length or 0) >= 2048
+                and request.accept_encodings.best_match(["gzip", "identity"]) == "gzip"):
+            response.set_data(gzip.compress(response.get_data(), compresslevel=1, mtime=0))
+            response.headers["Content-Encoding"] = "gzip"
+        return response
+
+    @app.after_request
     def vary_cors_origin(response):
         # Vary even without a match so caches keep granted and ungranted responses apart.
         response.vary.add("Origin")
-        if request.method in {"GET", "HEAD"} and personal_resource_view_user_id() is not None:
+        protected_media = is_user_management_enabled() and request.endpoint in {
+            "library.get_movie_image_asset", "library.get_season_poster_asset",
+            "player.stream_resource", "player.stream_resource_transcoded",
+            "player.transcode_resource_audio", "player.get_resource_external_playback",
+        }
+        if request.method in {"GET", "HEAD"} and (protected_media or personal_resource_view_user_id() is not None):
+            response.cache_control.public = None
             response.cache_control.private = True
             response.cache_control.no_store = True
         return response

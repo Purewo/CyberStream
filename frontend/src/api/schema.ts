@@ -5531,7 +5531,7 @@ export interface components {
         UserVisibilityPreview: {
             user?: components["schemas"]["User"];
             /** @enum {string} */
-            default_scope?: "all_libraries" | "allow_libraries" | "disabled_user";
+            default_scope?: "no_libraries" | "all_libraries" | "allow_libraries" | "disabled_user";
             allow_library_ids?: number[];
             deny_library_ids?: number[];
             visible_library_ids?: number[];
@@ -8839,7 +8839,7 @@ export interface operations {
     };
     reportProgress: {
         parameters: {
-            query?: never;
+            query?: { ticket?: string };
             header?: never;
             path?: never;
             cookie?: never;

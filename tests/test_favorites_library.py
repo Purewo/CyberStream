@@ -13,7 +13,7 @@ from werkzeug.security import generate_password_hash
 
 from backend.app import create_app
 from backend.app.extensions import db
-from backend.app.models import Library, LibrarySource, MediaResource, Movie, StorageSource, User, UserFavorite, UserVaultSecret
+from backend.app.models import Library, LibrarySource, MediaResource, Movie, StorageSource, User, UserFavorite, UserLibraryRule, UserVaultSecret
 from backend.app.services.login_rate_limit import clear_all_login_failures
 from backend.app.services.users import set_user_password
 
@@ -303,6 +303,14 @@ class FavoritesUserIsolationTests(unittest.TestCase):
             path="movies/shared.mkv",
             filename="shared.mkv",
         ))
+        library = Library(name="Shared", slug="shared")
+        db.session.add(library)
+        db.session.flush()
+        alice = User.query.filter_by(username="alice").one()
+        db.session.add_all([
+            LibrarySource(library_id=library.id, source_id=self.source.id, root_path="movies"),
+            UserLibraryRule(user_id=alice.id, library_id=library.id, mode="allow"),
+        ])
         db.session.commit()
         return movie
 

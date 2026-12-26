@@ -119,6 +119,9 @@ class LocalProvider(StorageProvider):
             return False
         return os.path.isdir(full_path)
 
+    def file_exists(self, relative_path):
+        return os.path.isfile(self._resolve_path(relative_path))
+
     def health_check(self, relative_path=''):
         try:
             full_path = self._resolve_path(relative_path)

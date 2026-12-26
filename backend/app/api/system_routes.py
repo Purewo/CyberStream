@@ -11,6 +11,7 @@ from flask import Blueprint, current_app, request
 
 from backend.app import config as backend_config
 from backend.app.services.scanner import scanner_engine
+from backend.app.services.scan_scope import ScanActor
 from backend.app.services.tmdb import scraper as tmdb_scraper
 from backend.app.services.update_check import get_update_check_payload
 from backend.app.utils.response import api_error, api_response
@@ -30,17 +31,24 @@ def _scan_background_task(app):
 
 @system_bp.route('/scan', methods=['GET'])
 def get_scan_status():
-    return api_response(data=scanner_engine.get_status())
+    return api_response(data=scanner_engine.status_for(ScanActor.current()))
 
 
 @system_bp.route('/scan', methods=['POST'])
 def trigger_scan():
+    actor = ScanActor.current()
+    if not actor or not actor.admin:
+        return api_error(code=40310, msg="Admin permission required", http_status=403)
     if not scanner_engine.try_start_scan():
         return api_error(code=42900, msg="Scanner is already running", http_status=429)
 
     app = current_app._get_current_object()
     thread = threading.Thread(target=_scan_background_task, args=(app,))
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        scanner_engine.finish_scan()
+        raise
     return api_response(msg="Scan task accepted", http_status=202)
 
 

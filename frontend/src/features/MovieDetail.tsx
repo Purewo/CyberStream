@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { ChevronLeft, PlayCircle, Plus, Download, Share2, Star, User, RotateCcw, FileVideo, Play, Cpu, HardDrive, Music, Box, Monitor, Activity, Database, Sparkles, ArrowRight, Terminal, Zap, RefreshCw, FileText, FolderSync } from 'lucide-react';
 import { Movie, PlayOptions, HistoryItem } from '../types';
-import { movieService, resolveAssetUrl, authService, ensureTicket, appendTicket } from '../api';
+import { movieService, resolveAssetUrl, authService, ensureTicket, appendTicket, ticketScope } from '../api';
 import { shellOpen, platform } from '../platform';
 import { launchExternalPlayerNative, needsUserAgentRewrite, pickUserAgentForRewrite, getMediaProxyBase, wrapWithMediaProxy, PlaybackHandoffHint } from '../platform/nativePlayer';
+import { createPlaybackResourceSnapshot, mergeResourceGroups, normalizePositiveSeason, type PlaybackResourceSnapshot } from '../platform/webPlaybackResources';
 import { formatBytes, formatDuration } from '../utils';
 import { MovieCard } from '../components/movies/Cards';
 import { TechBadge } from '../components/ui/CyberComponents';
@@ -118,14 +119,15 @@ interface MovieDetailProps {
   movie: Movie;
   history: HistoryItem[];
   onBack: () => void;
-  onPlay: (options: PlayOptions) => void;
+  onPlay: (options: PlayOptions, resourceSnapshot?: PlaybackResourceSnapshot | null) => void;
   onMovieSelect: (m: Movie) => void;
   isFavorite: boolean;
   onToggleFavorite: (m: Movie) => void;
   onUpdateMovie?: (m: Movie) => void;
+  authContext?: string;
 }
 
-export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack, onPlay, onMovieSelect, isFavorite, onToggleFavorite, onUpdateMovie }) => {
+export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack, onPlay, onMovieSelect, isFavorite, onToggleFavorite, onUpdateMovie, authContext }) => {
   const [currentPropMovie, setCurrentPropMovie] = useState(movie);
   const [fullMovieData, setFullMovieData] = useState<Movie>(movie);
   const [resourceGroups, setResourceGroups] = useState<import('../types').MovieResourceGroups | null>(null);
@@ -138,6 +140,13 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
   const [isManagingSubtitles, setIsManagingSubtitles] = useState(false);
   // 已 hydrate 过的季号，避免重复拉取。null 表示「无季的独立资源已加载」
   const loadedSeasonsRef = useRef<Set<number | null>>(new Set());
+  const resourceSnapshotRef = useRef<PlaybackResourceSnapshot | null>(null);
+  const resolvedAuthContext = authContext || ticketScope();
+  const authContextRef = useRef<string>(resolvedAuthContext);
+  if (authContextRef.current !== resolvedAuthContext) {
+    authContextRef.current = resolvedAuthContext;
+    resourceSnapshotRef.current = null;
+  }
 
   // Sync state instantly when the movie prop changes (e.g. clicking a recommendation)
   if (movie.id !== currentPropMovie.id || movie.target_season !== currentPropMovie.target_season) {
@@ -148,11 +157,13 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
       setActiveSeason(movie.target_season ?? null);
       setLoading(true);
       loadedSeasonsRef.current = new Set();
+      resourceSnapshotRef.current = null;
       // Let the useEffect handle the actual fetching below based on new movie.id
   }
 
   const handleRefreshMovie = async () => {
     setIsRefreshing(true);
+    resourceSnapshotRef.current = null;
     try {
       const mediaHint = (movie.type === 'series' || movie.type === 'tv') ? 'tv' : 'movie';
       const updatedMovie = await movieService.refreshMetadata(String(movie.id), { media_type_hint: mediaHint });
@@ -191,6 +202,7 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
   const handleSyncResources = async () => {
     if (isSyncingResources) return;
     setIsSyncingResources(true);
+    resourceSnapshotRef.current = null;
     try {
       toast.info(`正在同步《${movie.title}》的资源...`);
       const result = await movieService.syncResources(movie.id);
@@ -223,8 +235,11 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    resourceSnapshotRef.current = null;
 
-    const initialSeason = movie.target_season ?? undefined;
+    const initialSeason = normalizePositiveSeason(movie.target_season);
+    const requestAuthContext = authContextRef.current;
+    const requestTicketScope = ticketScope();
 
     movieService.getDetail(movie.id).then(detail => {
       if (cancelled || !detail) return;
@@ -240,11 +255,17 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
     });
 
     movieService.getResources(movie.id, initialSeason).then(resData => {
-      if (cancelled) return;
+      if (cancelled || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
       if (resData) {
         setResourceGroups(resData);
-        loadedSeasonsRef.current.add(null);
         const hydratedSeason = (resData as any).summary?.selected_season;
+        resourceSnapshotRef.current = createPlaybackResourceSnapshot(
+          movie.id,
+          requestAuthContext,
+          resData,
+          typeof hydratedSeason === 'number' ? hydratedSeason : initialSeason,
+        );
+        loadedSeasonsRef.current.add(null);
         if (typeof hydratedSeason === 'number') {
           loadedSeasonsRef.current.add(hydratedSeason);
         } else if (initialSeason !== undefined) {
@@ -281,47 +302,24 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
     if (!resourceGroups) return;
 
     let cancelled = false;
+    const requestAuthContext = authContextRef.current;
+    const requestTicketScope = ticketScope();
     const fetchSeason = async () => {
       setSeasonLoading(true);
       try {
-        const fresh = await movieService.getResources(movie.id, activeSeason);
-        if (cancelled || !fresh) return;
+        const fresh = await movieService.getResources(movie.id, normalizePositiveSeason(activeSeason));
+        if (cancelled || !fresh || authContextRef.current !== requestAuthContext || ticketScope() !== requestTicketScope) return;
 
         // 合并：以新返回的 items 覆盖同 id 的旧条目（带最新 user_data / playback 等）
         setResourceGroups(prev => {
-          if (!prev) return fresh;
-          const byId = new Map<string, import('../types').Resource>();
-          (prev.items || []).forEach(r => byId.set(r.id, r));
-          (fresh.items || []).forEach(r => byId.set(r.id, r));
-          const mergedItems = Array.from(byId.values());
-
-          // 用新 groups.seasons 中该季的 resource_ids 替换旧的（其他季保持原状）
-          const prevSeasons = prev.groups?.seasons || [];
-          const freshSeasons = fresh.groups?.seasons || [];
-          const mergedSeasons = prevSeasons.map(ps => {
-            const updated = freshSeasons.find(fs => fs.season === ps.season);
-            if (updated && (updated.resource_ids?.length || 0) > 0) {
-              return { ...ps, ...updated };
-            }
-            return ps;
-          });
-          // 兜底：若新返回里有旧 prev 不存在的季，也并进来
-          freshSeasons.forEach(fs => {
-            if (!mergedSeasons.some(ms => ms.season === fs.season)) {
-              mergedSeasons.push(fs);
-            }
-          });
-
-          return {
-            ...prev,
-            items: mergedItems,
-            groups: {
-              ...prev.groups,
-              seasons: mergedSeasons,
-              standalone: fresh.groups?.standalone ?? prev.groups?.standalone,
-            } as any,
-            summary: fresh.summary ?? prev.summary,
-          };
+          const merged = mergeResourceGroups(prev, fresh);
+          resourceSnapshotRef.current = createPlaybackResourceSnapshot(
+            movie.id,
+            requestAuthContext,
+            merged,
+            activeSeason,
+          );
+          return merged;
         });
         loadedSeasonsRef.current.add(activeSeason);
       } finally {
@@ -514,20 +512,31 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
   const subtitleUrlForVlc = externalSubtitle.format === 'sup' ? undefined : externalSubtitleUrl;
   const subtitleSkippedForVlc = externalSubtitle.format === 'sup';
 
+  // 后端把季号放在 resource_info.display.season，顶层 season 只有旧数据才有。
+  const resourceSeason = (r?: import('../types').Resource | null) =>
+    r?.resource_info?.display?.season ?? r?.season ?? undefined;
+
   const handlePlay = () => {
     // 「从头播放」语义：忽略 resumeRecord，回到当前季第一集（或唯一资源）从 0 秒起。
     // 显式带 startTime: 0 是为了把 Player 里读到的 user_data 进度盖掉。
     if (defaultPlayResource) {
-      onPlay({ resourceId: defaultPlayResource.id, startTime: 0 });
+      onPlay(
+        { resourceId: defaultPlayResource.id, startTime: 0, season: resourceSeason(defaultPlayResource) },
+        resourceSnapshotRef.current,
+      );
     }
   };
 
   const handleResume = () => {
     if (resumeRecord) {
-        onPlay({ 
-            resourceId: resumeRecord.resourceId, 
-            startTime: resumeRecord.progress 
-        });
+        onPlay(
+            {
+                resourceId: resumeRecord.resourceId,
+                startTime: resumeRecord.progress,
+                season: resourceSeason(targetPlayResource),
+            },
+            resourceSnapshotRef.current,
+        );
     }
   };
 
@@ -949,6 +958,7 @@ export const MovieDetail: React.FC<MovieDetailProps> = ({ movie, history, onBack
            episode={isSeries && currentSeasonGroupItems.length > 0 ? currentSeasonGroupItems[0].episode : undefined}
            onClose={() => setIsManagingSubtitles(false)}
            onSubtitlesChange={(items, defaultId) => {
+               resourceSnapshotRef.current = null;
                if (onUpdateMovie) {
                    handleRefreshMovie();
                }

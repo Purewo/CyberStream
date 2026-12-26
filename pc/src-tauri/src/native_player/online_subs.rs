@@ -256,7 +256,7 @@ fn build_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
 /// 代托管模式拼播放票：worker 跑在独立线程，拿不到 WebView 的 HttpOnly
 /// cookie，所以靠 ?ticket=... 过后端认证（与前端 appendTicket 对齐）。
 /// ticket 为 None（单 token / 本地模式）时原样返回 url。
-fn append_ticket(url: &str, ticket: Option<&str>) -> String {
+pub(super) fn append_ticket(url: &str, ticket: Option<&str>) -> String {
     match ticket {
         Some(t) if !t.is_empty() && !url.contains("ticket=") => {
             let sep = if url.contains('?') { '&' } else { '?' };
@@ -268,7 +268,7 @@ fn append_ticket(url: &str, ticket: Option<&str>) -> String {
 
 /// 最小 URL 百分号编码——票据是后端生成的 opaque 串（通常 base64url / hex），
 /// 只对非 unreserved 字符转义，避免拉 url crate。
-fn urlencode(s: &str) -> String {
+pub(super) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

@@ -6,9 +6,15 @@ SQLITE_COLUMN_PATCHES = {
     "mcp_access": {
         "token_scopes": "ALTER TABLE mcp_access ADD COLUMN token_scopes JSON",
         "token_ciphertext": "ALTER TABLE mcp_access ADD COLUMN token_ciphertext BLOB",
+        "token_scope_revision": "ALTER TABLE mcp_access ADD COLUMN token_scope_revision VARCHAR(32)",
     },
     "storage_sources": {
         "owner_user_id": "ALTER TABLE storage_sources ADD COLUMN owner_user_id INTEGER REFERENCES users(id)",
+    },
+    "libraries": {
+        "owner_user_id": "ALTER TABLE libraries ADD COLUMN owner_user_id INTEGER REFERENCES users(id)",
+        "personal_name": "ALTER TABLE libraries ADD COLUMN personal_name VARCHAR(100)",
+        "personal_slug": "ALTER TABLE libraries ADD COLUMN personal_slug VARCHAR(100)",
     },
     "media_resources": {
         "title": "ALTER TABLE media_resources ADD COLUMN title VARCHAR(255)",
@@ -49,6 +55,20 @@ SQLITE_DROP_COLUMNS = {
 }
 
 SQLITE_INDEX_PATCHES = {
+    "libraries": [
+        {
+            "name": "ix_libraries_owner_user_id",
+            "ddl": "CREATE INDEX IF NOT EXISTS ix_libraries_owner_user_id ON libraries (owner_user_id)",
+        },
+        {
+            "name": "uq_libraries_personal_name",
+            "ddl": "CREATE UNIQUE INDEX IF NOT EXISTS uq_libraries_personal_name ON libraries (owner_user_id, personal_name)",
+        },
+        {
+            "name": "uq_libraries_personal_slug",
+            "ddl": "CREATE UNIQUE INDEX IF NOT EXISTS uq_libraries_personal_slug ON libraries (owner_user_id, personal_slug)",
+        },
+    ],
     "storage_sources": [{
         "name": "ix_storage_sources_owner_user_id",
         "ddl": "CREATE INDEX IF NOT EXISTS ix_storage_sources_owner_user_id ON storage_sources (owner_user_id)",
@@ -306,7 +326,7 @@ def ensure_sqlite_schema(engine):
 
     # Use model metadata for additive tables so indexes,
     # constraints and defaults match fresh installs.
-    from backend.app.models import McpAccess, McpConfig, McpSession, UserHiddenResource
+    from backend.app.models import LibraryShare, McpAccess, McpConfig, McpSession, UserHiddenResource
 
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
@@ -398,7 +418,7 @@ def ensure_sqlite_schema(engine):
 
                 conn.execute(text(index_patch["ddl"]))
 
-        for model in (McpConfig, McpAccess, McpSession, UserHiddenResource):
+        for model in (McpConfig, McpAccess, McpSession, UserHiddenResource, LibraryShare):
             if model.__tablename__ not in existing_tables:
                 conn.execute(CreateTable(model.__table__, if_not_exists=True))
                 for index in model.__table__.indexes:

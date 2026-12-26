@@ -1,5 +1,10 @@
 package com.purewo.cyberstream.ui.screens
 
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import com.purewo.cyberstream.ui.LocalAuth
+import com.purewo.cyberstream.data.describeLibrary
+import com.purewo.cyberstream.data.Library
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -143,7 +148,10 @@ fun StorageScreen(actions: CyberActions) {
                 state.error != null -> item { MessageBox("加载失败", detail = state.error, action = "重试", onAction = viewModel::load) }
                 state.sources.isEmpty() -> item {
                     MessageBox(
-                        "还没有资源库", detail = "添加网盘或 NAS 后，扫描即可把其中的影片收进片库。", action = "添加资源库",
+                        "还没有资源库",
+                        detail = if (LocalAuth.current.canManage) "添加网盘或 NAS 后，扫描即可把其中的影片收进片库。"
+                        else "添加自己的网盘，再选择目录建专辑。默认只有你自己能看到。",
+                        action = "添加资源库",
                         onAction = { actions.addStorage() },
                     )
                 }
@@ -191,7 +199,11 @@ private fun SourceMenu(source: StorageSource, enabled: Boolean, onLogin: () -> U
 
 // ---- 浏览与扫描
 
-data class StorageBrowseState(val busy: Boolean = false, val done: Boolean = false)
+data class StorageBrowseState(
+    val busy: Boolean = false, val done: Boolean = false, val error: String? = null,
+    /** 用当前目录新建的专辑，不为空时打开它。 */
+    val created: Library? = null,
+)
 
 class StorageBrowseViewModel(private val container: AppContainer, private val sourceId: String) : ViewModel() {
     val browser = FolderBrowser(viewModelScope) { container.api.folders(sourceId, it) }.also { it.start() }
@@ -209,6 +221,41 @@ class StorageBrowseViewModel(private val container: AppContainer, private val so
             mutableState.value = StorageBrowseState(done = result is ApiResult.Ok)
         }
     }
+
+    /** 依次新建专辑、绑定当前目录、开始扫描。目录绑定失败时撤销刚建的空专辑，可以直接重试。 */
+    fun createAlbum(name: String) {
+        if (state.value.busy) return
+        if (name.isBlank()) {
+            mutableState.value = StorageBrowseState(error = "请输入专辑名称")
+            return
+        }
+        val path = browser.state.value.path
+        mutableState.value = StorageBrowseState(busy = true)
+        viewModelScope.launch {
+            val library = when (val result = container.api.createLibrary(name.trim(), "")) {
+                is ApiResult.Ok -> result.data
+                is ApiResult.Fail -> return@launch fail(result.describeLibrary("专辑创建失败"))
+            }
+            val bound = container.api.bindLibrarySource(library.id, sourceId, path)
+            if (bound is ApiResult.Fail) {
+                container.api.deleteLibrary(library.id)
+                return@launch fail(bound.describeLibrary("目录添加失败"))
+            }
+            val scan = container.api.scanLibrary(library.id)
+            container.libraryChanges.changed()
+            container.messages.tryEmit(
+                if (scan is ApiResult.Fail) "专辑已建好，但扫描没有开始：${scan.describeLibrary("请稍后在专辑设置里重试")}"
+                else "专辑已建好，正在扫描，影片会陆续出现",
+            )
+            mutableState.value = StorageBrowseState(done = true, created = library)
+        }
+    }
+
+    fun clearError() = mutableState.update { it.copy(error = null) }
+
+    private fun fail(message: String) {
+        mutableState.value = StorageBrowseState(error = message)
+    }
 }
 
 @Composable
@@ -217,21 +264,64 @@ fun StorageBrowseScreen(actions: CyberActions, sourceId: String, name: String) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val folder by viewModel.browser.state.collectAsStateWithLifecycle()
     var confirming by remember { mutableStateOf(false) }
-    LaunchedEffect(state.done) { if (state.done) actions.back() }
+    // 普通账号的影片通过自己的专辑归类和查看，所以扫描前先用目录建专辑。
+    val personal = !LocalAuth.current.canManage
+    LaunchedEffect(state.done) {
+        if (!state.done) return@LaunchedEffect
+        actions.back()
+        state.created?.let { actions.browse(it.name, libraryId = it.id, manage = true) }
+    }
     BackHandler(enabled = !folder.atRoot && !state.done, onBack = viewModel.browser::up)
     Column(Modifier.fillMaxSize()) {
         PageHeader(name, onBack = { if (folder.atRoot) actions.back() else viewModel.browser.up() })
         FolderList(folder, viewModel.browser::open, viewModel.browser::reload, Modifier.weight(1f))
         FolderAction(
-            if (folder.atRoot) "扫描整个资源库" else "扫描当前目录", enabled = !folder.loading && folder.error == null, busy = state.busy,
-        ) { if (folder.atRoot) confirming = true else viewModel.scan() }
+            when {
+                personal -> if (folder.atRoot) "用整个资源库建专辑" else "用当前目录建专辑"
+                folder.atRoot -> "扫描整个资源库"
+                else -> "扫描当前目录"
+            },
+            enabled = !folder.loading && folder.error == null, busy = state.busy,
+        ) { if (personal || folder.atRoot) confirming = true else viewModel.scan() }
     }
-    if (confirming) {
+    if (confirming && personal) {
+        FolderAlbumDialog(
+            initial = folder.path.trim('/').substringAfterLast('/').ifEmpty { name }, whole = folder.atRoot, state,
+            onCreate = viewModel::createAlbum, onDismiss = { confirming = false; viewModel.clearError() },
+        )
+    } else if (confirming) {
         ConfirmDialog(
             "扫描整个资源库？", "内容多时需要较长时间。也可以先点进存放影片的目录，只扫描那里。", "扫描", { confirming = false }, danger = false,
             onConfirm = viewModel::scan,
         )
     }
+}
+
+@Composable
+private fun FolderAlbumDialog(
+    initial: String, whole: Boolean, state: StorageBrowseState, onCreate: (String) -> Unit, onDismiss: () -> Unit,
+) {
+    var name by rememberSaveable { mutableStateOf(initial.take(100)) }
+    val dismiss = { if (!state.busy) onDismiss() }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("用目录新建专辑") },
+        text = {
+            Column {
+                Text(
+                    if (whole) "会扫描整个资源库，内容多时需要较长时间。也可以先点进存放影片的目录。" else "会扫描这个目录，把其中的影片收进专辑。",
+                    Modifier.padding(bottom = 12.dp), color = skin.textMuted, fontSize = 13.sp,
+                )
+                OutlinedTextField(
+                    name, { name = it.take(100) }, Modifier.fillMaxWidth(), label = { Text("专辑名称") }, singleLine = true,
+                    enabled = !state.busy, isError = state.error != null, shape = RoundedCornerShape(skin.buttonRadius),
+                )
+                state.error?.let { Text(it, Modifier.padding(top = 8.dp), color = skin.danger, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = { TextButton({ onCreate(name) }, enabled = !state.busy) { Text(if (state.busy) "正在创建…" else "创建并扫描") } },
+        dismissButton = { TextButton(dismiss, enabled = !state.busy) { Text("取消") } },
+    )
 }
 
 @Composable
@@ -423,7 +513,7 @@ class StorageAddViewModel(private val container: AppContainer, kind: StorageKind
     }
 
     private fun finish() {
-        container.messages.tryEmit("资源库已连接，扫描后影片会出现在片库")
+        container.messages.tryEmit("资源库已连接，扫描存放影片的目录后即可观看")
         mutableState.update {
             it.copy(busy = false, done = true, browseId = it.sourceId.takeIf { existingId == null })
         }
@@ -486,11 +576,14 @@ private const val MAX_NAME_LENGTH = 50
 
 @Composable
 private fun KindList(state: StorageAddState, viewModel: StorageAddViewModel) {
+    // 需要填写服务器地址或本地路径的类型只给管理员使用。
+    val groups = listOf("网盘" to true, "NAS 与服务器" to false).filter { (_, managed) -> managed || LocalAuth.current.canManage }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomContentPadding(false))) {
         when {
             state.loading -> item { LoadingBox() }
             state.error != null -> item { MessageBox("加载失败", detail = state.error, action = "重试", onAction = viewModel::loadKinds) }
-            else -> listOf("网盘" to true, "NAS 与服务器" to false).forEach { (title, managed) ->
+            state.kinds.none { kind -> groups.any { it.second == kind.managed } } -> item { MessageBox("服务器没有可添加的网盘类型") }
+            else -> groups.forEach { (title, managed) ->
                 val kinds = state.kinds.filter { it.managed == managed }
                 if (kinds.isEmpty()) return@forEach
                 item(title) { Text(title, Modifier.padding(horizontal = PagePadding, vertical = 10.dp), color = skin.textMuted, fontSize = 13.sp) }

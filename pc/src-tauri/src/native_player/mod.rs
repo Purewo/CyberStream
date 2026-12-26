@@ -12,6 +12,7 @@ pub mod ffi;
 pub mod heartbeat;
 pub mod meta;
 pub mod online_subs;
+pub mod qualities;
 pub mod render;
 pub mod ui;
 pub mod window;
@@ -30,7 +31,11 @@ use crate::native_player::window::{InputEvent, KeyCode, MouseButton, PlayerWindo
 
 /// Drive the player end-to-end: window + GL context, libmpv handle +
 /// render context, egui HUD, frame loop, input forwarding.
-pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
+pub fn run_player_blocking(
+    opts: PlayOptions,
+    request_season: impl Fn(i32) -> bool,
+    season_rx: std::sync::mpsc::Receiver<SeasonReady>,
+) -> Result<(), String> {
     unsafe {
         let win = PlayerWindow::create()
             .map_err(|e| format!("PlayerWindow::create: {e}"))?;
@@ -152,6 +157,8 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
             std::sync::mpsc::channel::<crate::native_player::online_subs::BindReady>();
         let (delete_tx, delete_rx) =
             std::sync::mpsc::channel::<crate::native_player::online_subs::DeleteReady>();
+        let (quality_tx, quality_rx) =
+            std::sync::mpsc::channel::<crate::native_player::qualities::QualitiesReady>();
         // track-list 每秒拉一次 — 不在 observe_property 里走是因为 NODE
         // 格式解码代码量大、字符串 + serde_json 已经够用且更宽容。
         let mut last_track_pull = Instant::now()
@@ -450,6 +457,13 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
                 player.render_frame(cw, ch)?;
             }
 
+            while let Ok(ready) = quality_rx.try_recv() {
+                state.finish_quality_load(ready);
+            }
+            while let Ok((season, data)) = season_rx.try_recv() {
+                state.finish_season_load(season, data);
+            }
+
             // egui paints over the same FBO 0 with alpha blending.
             let mut actions = hud.paint(&state, cw, ch);
             // 视频自然播完（END_FILE/reason=EOF）→ 自动跳下一集。
@@ -537,9 +551,22 @@ pub fn run_player_blocking(opts: PlayOptions) -> Result<(), String> {
                             log::warn!("[native_player] switch quality loadfile failed: {e}");
                         }
                     }
+                    crate::native_player::controller::Action::LoadQualities { resource_id } => {
+                        if state.begin_quality_load(resource_id) {
+                            crate::native_player::qualities::spawn_load(
+                                opts.api_base.clone(),
+                                resource_id.clone(),
+                                state.playback_ticket.clone(),
+                                quality_tx.clone(),
+                            );
+                        }
+                    }
                     crate::native_player::controller::Action::SetSeason(s) => {
                         // 切换季 tab：只改状态，不动 mpv（用户接下来点集才换源）。
                         state.active_season = Some(*s);
+                        if state.begin_season_load(*s) && !request_season(*s) {
+                            state.finish_season_load(*s, None);
+                        }
                     }
                     crate::native_player::controller::Action::SetEpisodePage(p) => {
                         // 选集分段翻页：纯 UI 状态，不动 mpv。
@@ -1014,11 +1041,35 @@ pub struct PlayOptions {
     pub playback_ticket: Option<String>,
 }
 
+/// 一季的补发结果；None = webview 没取到。
+type SeasonReady = (i32, Option<crate::native_player::meta::SeasonResources>);
+
+/// 正在运行的播放窗口，按 session_id 接收补发的季资源。窗口关闭即移除，
+/// 迟到的结果没有接收方，不会流入下一次播放。
+static SEASON_SINKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<SeasonReady>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Tauri command。webview 应答 open_pc_player 的 season_requests。
+#[tauri::command]
+pub fn supply_player_season(
+    session_id: String,
+    season: i32,
+    data: Option<crate::native_player::meta::SeasonResources>,
+) {
+    if let Some(tx) = SEASON_SINKS.lock().ok().and_then(|sinks| sinks.get(&session_id).cloned()) {
+        let _ = tx.send((season, data));
+    }
+}
+
 /// Tauri command. Spawns the player on a dedicated thread so the async
 /// runtime stays responsive. Returns once the native window has been
 /// closed (Esc / "返回" button / video ended).
 #[tauri::command]
-pub async fn open_pc_player(options: PlayOptions) -> Result<(), String> {
+pub async fn open_pc_player(
+    options: PlayOptions,
+    season_requests: tauri::ipc::Channel<i32>,
+) -> Result<(), String> {
     eprintln!(
         "[native_player] open_pc_player invoked: current_resource_id={:?}, headers_len={}, has_movie={}",
         options.current_resource_id,
@@ -1027,7 +1078,15 @@ pub async fn open_pc_player(options: PlayOptions) -> Result<(), String> {
     );
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let result = run_player_blocking(options);
+        let (season_tx, season_rx) = std::sync::mpsc::channel();
+        let session = options.session_id.clone().unwrap_or_default();
+        if let Ok(mut sinks) = SEASON_SINKS.lock() {
+            sinks.insert(session.clone(), season_tx);
+        }
+        let result = run_player_blocking(options, |season| season_requests.send(season).is_ok(), season_rx);
+        if let Ok(mut sinks) = SEASON_SINKS.lock() {
+            sinks.remove(&session);
+        }
         if let Err(ref e) = result {
             eprintln!("[native_player] run_player_blocking error: {e}");
         }

@@ -127,7 +127,15 @@ class AudioTranscodeServiceTests(unittest.TestCase):
         self.assertIn("-sn", command)
         self.assertIn("-dn", command)
         self.assertIn("libmp3lame", command)
+        self.assertIn("-reconnect", command)
         self.assertEqual("pipe:1", command[-1])
+
+    def test_build_command_omits_http_options_for_local_input(self):
+        input_path = "C:/fixture/movie.mp4"
+        command = build_audio_transcode_command(input_path, ffmpeg_bin="ffmpeg")
+        self.assertNotIn("-reconnect", command)
+        self.assertNotIn("-rw_timeout", command)
+        self.assertEqual(input_path, command[command.index("-i") + 1])
 
     def test_build_command_can_use_ffmpeg_native_realtime_input(self):
         command = build_audio_transcode_command(
@@ -339,6 +347,38 @@ class AudioTranscodeServiceTests(unittest.TestCase):
             diagnostics["items"][0]["input"]["url"],
         )
 
+    def test_http_input_proxy_reuses_signatures_only_within_one_resource_location(self):
+        def proxy(query, location):
+            return _AudioTranscodeHttpInputProxy(
+                f"https://alist.example/download?{query}",
+                resource_id="resource-1",
+                owner_user_id="owner-1",
+                resource_location=location,
+                range_cache_bytes=1024,
+                max_retries=0,
+            )
+
+        old = proxy("file=one&sig=first", (1, "Old/movie.mkv"))
+        renewed = proxy("file=one&sig=renewed", (1, "Old/movie.mkv"))
+        _range_cache.put(old.cache_key, 0, b"old", resource_id=old.resource_id, content_length=3)
+        renewed.session.request = Mock(side_effect=AssertionError("expected cached bytes"))
+        cached = _FakeProxyHandler(range_header="bytes=0-2")
+        renewed.handle(cached)
+        self.assertEqual(b"old", cached.wfile.getvalue())
+
+        for location in [(1, "New/movie.mkv"), (2, "Old/movie.mkv")]:
+            with self.subTest(location=location):
+                moved = proxy("file=two&sig=new", location)
+                moved.session.request = Mock(return_value=_FakeProxyResponse(
+                    status_code=206,
+                    headers={"Content-Length": "3", "Content-Range": "bytes 0-2/3"},
+                    chunks=[b"new"],
+                ))
+                fresh = _FakeProxyHandler(range_header="bytes=0-2")
+                moved.handle(fresh)
+                self.assertEqual(b"new", fresh.wfile.getvalue())
+                moved.session.request.assert_called_once()
+
     def test_history_without_session_keeps_current_resource_cache_temporarily(self):
         _range_cache.configure(enabled=True, max_bytes=1024)
         _range_cache.put("resource-1:url", 0, b"current-cache", resource_id="resource-1")
@@ -455,6 +495,7 @@ class AudioTranscodeRouteTests(unittest.TestCase):
         self.assertEqual(b"abc", response.data)
         self.assertEqual("audio/mpeg", response.content_type)
         provider.get_ffmpeg_input.assert_called_once_with("Movie.TrueHD.mkv")
+        self.assertEqual((self.source.id, self.resource.path), create_stream.call_args.kwargs["resource_location"])
         options = create_stream.call_args.kwargs["options"]
         self.assertEqual(12.5, options.start_seconds)
         self.assertEqual(1, options.audio_track)

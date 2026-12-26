@@ -44,7 +44,7 @@ interface DownloadGateway {
  * 状态变更都在 [lock] 内完成，界面和前台服务只读取 [items]。
  */
 class DownloadCenter(
-    root: File,
+    private val root: File,
     private val downloader: SegmentedDownloader,
     private val gateway: DownloadGateway,
     private val scope: CoroutineScope,
@@ -53,7 +53,7 @@ class DownloadCenter(
     private val now: () -> Long = System::currentTimeMillis,
     private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : LocalLibrary {
-    private val store = DownloadStore(root)
+    @Volatile private var store = DownloadStore(root)
     private val lock = Any()
     private val jobs = HashMap<String, Job>()
     private val mutableItems = MutableStateFlow(store.load())
@@ -108,6 +108,7 @@ class DownloadCenter(
     fun delete(id: String) {
         synchronized(lock) {
             mutableItems.value = items.value.filterNot { it.id == id }
+            val store = store
             chain(id) { store.delete(id) }
         }
         pump()
@@ -125,6 +126,21 @@ class DownloadCenter(
         items.value.filter { it.status == DownloadStatus.Running }.forEach { item ->
             stop(item.id) { it.copy(status = DownloadStatus.Queued) }
         }
+    }
+
+    /** 只显示和传输 [owner] 的任务，其他账号的文件原样保留。 */
+    fun use(owner: String?, adoptLegacy: Boolean = false) {
+        synchronized(lock) {
+            if (owner == store.owner) return
+            items.value.forEach { item ->
+                if (item.status == DownloadStatus.Running) stop(item.id) { it.copy(status = DownloadStatus.Queued) }
+                jobs[item.id]?.cancel()
+            }
+            store = DownloadStore(root, owner)
+            if (adoptLegacy) store.adoptLegacy()
+            mutableItems.value = store.load()
+        }
+        pump()
     }
 
     // ---- 本地播放
@@ -150,10 +166,12 @@ class DownloadCenter(
     override fun played(id: String) {
         synchronized(lock) {
             if (item(id)?.completed != true) return
+            val store = store
             chain(id) {
+                val job = currentCoroutineContext()[Job]
                 val item = item(id) ?: return@chain
-                val subtitles = cacheSubtitles(item) ?: return@chain
-                change(id) { it.copy(subtitles = subtitles) }
+                val subtitles = cacheSubtitles(item, store) ?: return@chain
+                synchronized(lock) { if (job?.isActive == true) change(id) { it.copy(subtitles = subtitles) } }
             }
         }
     }
@@ -173,7 +191,8 @@ class DownloadCenter(
                 running >= MAX_RUNNING -> show(item.id) { it.copy(note = "排队中") }
                 else -> {
                     change(item.id) { it.copy(status = DownloadStatus.Running, note = null) }
-                    chain(item.id) { transfer(item.id) }
+                    val store = store
+                    chain(item.id) { transfer(item.id, store) }
                 }
             }
         }
@@ -199,7 +218,7 @@ class DownloadCenter(
         change(id) { change(it).copy(bytesPerSecond = 0, threads = 0) }
     }
 
-    private suspend fun transfer(id: String) {
+    private suspend fun transfer(id: String, store: DownloadStore) {
         val job = currentCoroutineContext()[Job]
         // 暂停或删除后，旧传输的回调不能再改动任务。
         fun update(save: Boolean, change: (DownloadItem) -> DownloadItem): Boolean = synchronized(lock) {
@@ -227,7 +246,7 @@ class DownloadCenter(
                     }
                 },
             )
-            val subtitles = cacheSubtitles(item).orEmpty()
+            val subtitles = cacheSubtitles(item, store).orEmpty()
             val name = store.videoName(item.resource)
             val finished = update(save = true) {
                 // 改名和完成标记在同一把锁内，暂停不会落在两者之间。
@@ -266,7 +285,7 @@ class DownloadCenter(
     }
 
     /** 字幕失败不影响视频完成，下次在线播放后会再次补齐。 */
-    private suspend fun cacheSubtitles(item: DownloadItem): List<JSONObject>? {
+    private suspend fun cacheSubtitles(item: DownloadItem, store: DownloadStore): List<JSONObject>? {
         val remote = try {
             gateway.subtitles(item)
         } catch (_: IOException) {

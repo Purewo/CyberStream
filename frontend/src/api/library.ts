@@ -10,16 +10,24 @@ export const libraryService = {
   },
   
   createLibrary: async (name: string, slug: string, description?: string): Promise<number | null> => {
-    try {
-      const data = await fetchApi<{ id: number }>('/v1/libraries', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, slug, description })
-      });
-      return data?.id || null;
-    } catch {
-      return null;
+    const res = await libraryService.createLibraryWithResult(name, slug, description);
+    return res.ok && typeof res.id === 'number' ? res.id : null;
+  },
+
+  createLibraryWithResult: async (
+    name: string,
+    slug: string,
+    description?: string,
+  ): Promise<{ ok: boolean; id?: number; msg?: string; code?: number; status: number }> => {
+    const res = await fetchApiRaw<{ id: number }>('/v1/libraries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, slug, description }),
+    });
+    if (res.ok && typeof res.data?.id === 'number') {
+      return { ok: true, id: res.data.id, code: res.code, status: res.status };
     }
+    return { ok: false, msg: res.msg || `HTTP ${res.status}`, code: res.code, status: res.status };
   },
 
   updateLibrary: async (id: number, data: any): Promise<boolean> => {
@@ -54,17 +62,100 @@ export const libraryService = {
   },
 
   bindLibrarySource: async (libraryId: number, sourceId: number, rootPath: string = '/'): Promise<boolean> => {
-    try {
-      const res = await fetch(`${getApiBase()}/v1/libraries/${libraryId}/sources`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_id: sourceId, root_path: rootPath })
-      });
-      return res.ok;
-    } catch {
-      return false;
+    const res = await libraryService.bindLibrarySourceWithResult(libraryId, sourceId, rootPath);
+    return res.ok;
+  },
+
+  bindLibrarySourceWithResult: async (
+    libraryId: number,
+    sourceId: number,
+    rootPath: string = '/',
+  ): Promise<{ ok: boolean; msg?: string; code?: number; status: number }> => {
+    const res = await fetchApiRaw<unknown>(`/v1/libraries/${libraryId}/sources`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_id: sourceId, root_path: rootPath }),
+    });
+    if (res.ok) return { ok: true, code: res.code, status: res.status };
+    return { ok: false, msg: res.msg || `HTTP ${res.status}`, code: res.code, status: res.status };
+  },
+
+  /**
+   * 个人库显式共享列表：GET /v1/libraries/{id}/shares
+   * 兼容旧后端（404/405/501 返回 unsupported=true，不崩溃）。
+   */
+  getLibraryShares: async (
+    libraryId: number,
+  ): Promise<{
+    ok: boolean;
+    items: import('../types/index').LibraryShareItem[];
+    unsupported?: boolean;
+    status: number;
+    msg?: string;
+  }> => {
+    const res = await fetchApiRaw<any>(`/v1/libraries/${libraryId}/shares`, { cache: 'no-store' });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { ok: false, items: [], unsupported: true, status: res.status, msg: res.msg };
     }
+    if (!res.ok) {
+      return { ok: false, items: [], status: res.status, msg: res.msg || `HTTP ${res.status}` };
+    }
+    const rawItems = Array.isArray(res.data)
+      ? res.data
+      : Array.isArray(res.data?.items)
+        ? res.data.items
+        : [];
+    const items: import('../types/index').LibraryShareItem[] = rawItems
+      .filter((item: any) => item && typeof item.user_id === 'number')
+      .map((item: any) => ({
+        id: item.id,
+        library_id: item.library_id ?? libraryId,
+        user_id: item.user_id,
+        username: String(item.username || item.user?.username || ''),
+        display_name: item.display_name ?? item.user?.display_name ?? null,
+        permission: item.permission || item.mode || 'read',
+        created_at: item.created_at ?? null,
+      }));
+    return { ok: true, items, status: res.status };
+  },
+
+  /**
+   * 显式共享个人库给指定用户：POST /v1/libraries/{id}/shares
+   */
+  shareLibrary: async (
+    libraryId: number,
+    target: { username?: string; userId?: number },
+  ): Promise<{ ok: boolean; unsupported?: boolean; status: number; msg?: string; data?: any }> => {
+    const body: Record<string, unknown> = {};
+    if (target.username) body.username = target.username.trim();
+    if (typeof target.userId === 'number') body.user_id = target.userId;
+    const res = await fetchApiRaw<any>(`/v1/libraries/${libraryId}/shares`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { ok: false, unsupported: true, status: res.status, msg: res.msg };
+    }
+    if (res.ok) return { ok: true, status: res.status, data: res.data };
+    return { ok: false, status: res.status, msg: res.msg || `HTTP ${res.status}` };
+  },
+
+  /**
+   * 撤销个人库共享：DELETE /v1/libraries/{id}/shares/{targetUserId}
+   */
+  revokeLibraryShare: async (
+    libraryId: number,
+    targetUserId: number,
+  ): Promise<{ ok: boolean; unsupported?: boolean; status: number; msg?: string }> => {
+    const res = await fetchApiRaw<unknown>(`/v1/libraries/${libraryId}/shares/${targetUserId}`, {
+      method: 'DELETE',
+    });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { ok: false, unsupported: true, status: res.status, msg: res.msg };
+    }
+    if (res.ok) return { ok: true, status: res.status };
+    return { ok: false, status: res.status, msg: res.msg || `HTTP ${res.status}` };
   },
 
   unbindLibrarySource: async (libraryId: number, bindingId: number): Promise<boolean> => {

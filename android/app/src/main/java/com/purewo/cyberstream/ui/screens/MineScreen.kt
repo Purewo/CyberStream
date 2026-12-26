@@ -50,7 +50,6 @@ import com.purewo.cyberstream.BuildConfig
 import com.purewo.cyberstream.R
 import com.purewo.cyberstream.data.AuthStatus
 import com.purewo.cyberstream.ui.CyberActions
-import com.purewo.cyberstream.ui.LocalCanManage
 import com.purewo.cyberstream.ui.LocalContainer
 import com.purewo.cyberstream.ui.LocalWide
 import com.purewo.cyberstream.ui.PageHeader
@@ -80,11 +79,16 @@ fun MineScreen(actions: CyberActions, app: AppViewModel, auth: AuthStatus) {
             }
         }
         val preferences: @Composable (Modifier) -> Unit = { top ->
-            if (LocalCanManage.current) {
-                SectionTitle("管理", top)
-                MenuCard { MenuRow(icon(R.drawable.ic_movie), "资源库", "添加网盘、NAS，扫描影片", onClick = actions::storage) }
+            if (auth.canOwn) {
+                SectionTitle(if (auth.canManage) "管理" else "我的内容", top)
+                MenuCard {
+                    MenuRow(
+                        icon(R.drawable.ic_movie), "资源库", if (auth.canManage) "添加网盘、NAS，扫描影片" else "添加自己的网盘，选目录建专辑",
+                        onClick = actions::storage,
+                    )
+                }
             }
-            SectionTitle("外观", if (LocalCanManage.current) Modifier.padding(top = 10.dp) else top)
+            SectionTitle("外观", if (auth.canOwn) Modifier.padding(top = 10.dp) else top)
             MenuCard { MenuRow(rememberVectorPainter(Icons.Filled.Star), "皮肤", skin.name, onClick = actions::skins) }
             SectionTitle("连接与关于", Modifier.padding(top = 10.dp))
             MenuCard {

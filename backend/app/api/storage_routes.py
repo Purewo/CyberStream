@@ -1,19 +1,33 @@
 import logging
+import re
 import threading
+from pathlib import Path
 
-from flask import Blueprint, Response, current_app, request
+from flask import Blueprint, Response, current_app, g, request
 
 from backend.app.api.helpers import get_json_object_payload
 from backend.app.db.database import scanner_adapter
 from backend.app.extensions import db
-from backend.app.models import StorageSource
+from backend.app.models import StorageSource, User
 from backend.app.providers.base import StorageProviderError
 from backend.app.providers.factory import provider_factory
+from backend.app.security import get_current_user, is_admin_request, is_user_management_enabled
 from backend.app.services.managed_alist import ManagedAListClient, ManagedAListError, ManagedOpenListClient
 from backend.app.services.metadata_policy import ScraperPolicyError, normalize_scraper_policy_payload
 from backend.app.services.scanner import scanner_engine
+from backend.app.services.scan_scope import is_personal_cloud_source
 from backend.app.services.urls import api_url_for
 from backend.app.services.vault import VaultAccessError, verify_vault_pin
+from backend.app.storage.authorization import (
+    AUTH_SESSION_KEY,
+    PERSONAL_SOURCE_TYPES,
+    has_live_auth_session,
+    is_personal_storage_endpoint,
+    managed_auth_route,
+    new_auth_session,
+    try_source_write_lock,
+    validated_cloud_path,
+)
 from backend.app.storage.source_registry import (
     list_supported_source_types,
     get_source_capabilities,
@@ -28,6 +42,186 @@ logger = logging.getLogger(__name__)
 storage_bp = Blueprint('storage', __name__, url_prefix='/api/v1')
 BAIDUNETDISK_DEFAULT_DOWNLOAD_API = "crack_video"
 QUARK_UC_OPENLIST_LINK_METHOD = "download"
+
+
+def _personal_storage_request():
+    return is_user_management_enabled() and not is_admin_request()
+
+
+def _source_query():
+    query = StorageSource.query
+    if not _personal_storage_request():
+        return query
+    user = get_current_user()
+    return query.filter(
+        StorageSource.owner_user_id == (user.id if user else -1),
+        StorageSource.type.in_(PERSONAL_SOURCE_TYPES),
+    )
+
+
+def _source_by_id(source_id):
+    if not 0 < source_id < 2**63:
+        return None
+    return _source_query().filter(StorageSource.id == source_id).one_or_none()
+
+
+def _source_not_found():
+    return api_error(code=40402, msg="Source not found", http_status=404)
+
+
+def _lock_source(source_id):
+    database = db.engine.url.database if db.engine.dialect.name == "sqlite" else None
+    if database and database != ":memory:":
+        database_path = Path(database).resolve()
+        directory = database_path.with_name(f".{database_path.name}.storage-locks")
+    else:
+        directory = Path(current_app.instance_path) / "storage-locks"
+    lock = try_source_write_lock(directory, source_id)
+    if not lock.__enter__():
+        lock.__exit__(None, None, None)
+        return api_error(code=40961, msg="Storage source is busy", http_status=409)
+    g.storage_write_lock = lock
+    return None
+
+
+@storage_bp.teardown_request
+def _release_source_lock(error):
+    lock = g.pop("storage_write_lock", None)
+    if lock is not None:
+        lock.__exit__(None, None, None)
+
+
+def _managed_route():
+    return managed_auth_route(request.url_rule.rule if request.url_rule else "")
+
+
+def _new_managed_source(name, source_type, config):
+    user = get_current_user()
+    return StorageSource(name=name, type=source_type, config=config, owner_user_id=user.id if user else None)
+
+
+def _managed_config(source_type, config):
+    normalized = normalize_source_config(source_type, config)
+    if not is_user_management_enabled():
+        return normalized
+    flow, action = _managed_route()
+    if normalized.get("auth_state") in {"qr_pending", "sms_pending", "oauth_pending"}:
+        auth_session = (
+            new_auth_session(get_current_user(), flow)
+            if action in {"start", "restart"}
+            else config.get(AUTH_SESSION_KEY)
+        )
+        if auth_session is not None:
+            normalized[AUTH_SESSION_KEY] = auth_session
+    else:
+        auth = config.get(AUTH_SESSION_KEY)
+        if normalized.get("auth_state") == "ready" and auth:
+            active_version = db.session.query(User.session_version).filter(
+                User.id == auth["user_id"], User.is_enabled.is_(True)
+            ).scalar()
+            if active_version != auth["session_version"]:
+                raise StorageProviderError("The authorization account session expired", code=40061)
+        for field in ("qr_uid", "qr_sign", "qr_time", "qr_sid", "oauth_state"):
+            normalized.pop(field, None)
+    return normalized
+
+
+@storage_bp.before_request
+def _authorize_storage_request():
+    if not is_user_management_enabled() or request.method == "OPTIONS":
+        return None
+
+    endpoint = request.endpoint
+    personal = _personal_storage_request()
+    if personal and endpoint in {
+        "storage.add_source", "storage.preview_storage", "storage.scan_specific_source",
+        "storage.set_source_offline_owner",
+    }:
+        return api_error(code=40310, msg="Admin permission required", http_status=403)
+
+    flow, action = _managed_route()
+    if action == "callback":
+        return None  # The provider callback validates the persisted OAuth state.
+    if flow:
+        if not is_personal_storage_endpoint(request.method, endpoint, request.url_rule.rule):
+            return api_error(code=40310, msg="Storage provider is unavailable", http_status=403)
+        user = get_current_user()
+        if user is None:
+            return api_error(code=40100, msg="Account login required", http_status=401)
+        payload = _get_json_payload()
+        if personal:
+            try:
+                for field in ("root_path", "cloud_root_path", "root_folder_path"):
+                    validated_cloud_path(payload.get(field))
+                folder_id = payload.get("root_folder_id")
+                if folder_id is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{0,128}", str(folder_id).strip()):
+                    raise StorageProviderError("Invalid cloud folder ID", code=40036)
+            except StorageProviderError as error:
+                return api_error(code=error.code, msg=error.message)
+        if action == "start" or (flow, action) == ("123pan", "login"):
+            return None
+        source_id, error = _parse_source_id(payload)
+        if error is not None:
+            return error
+        source = _source_by_id(source_id)
+        if source is None:
+            return _source_not_found()
+        if source.type != flow.split("/", 1)[0]:
+            return api_error(code=40061, msg="Storage source type does not match the authorization provider")
+    elif (
+        (request.method in {"PATCH", "DELETE"} or endpoint == "storage.set_source_offline_owner")
+        and "id" in (request.view_args or {})
+    ):
+        source_id = request.view_args["id"]
+        source = _source_by_id(source_id)
+        if source is None:
+            return _source_not_found()
+    else:
+        return None
+
+    error = _lock_source(source_id)
+    if error is not None:
+        return error
+    db.session.expire(source)
+    source = _source_by_id(source_id)
+    if source is None:
+        return _source_not_found()
+    if not flow:
+        return None
+
+    if source.type != flow.split("/", 1)[0]:
+        return _source_not_found()
+    if action == "restart":
+        if source.owner_user_id != user.id:
+            return api_error(code=40310, msg="Only the account that owns this source can reauthorize it", http_status=403)
+        return None
+
+    config = source.config or {}
+    auth_state = config.get("auth_state")
+    if source.owner_user_id != user.id:
+        return _source_not_found()
+    if auth_state == "ready" and action in {"poll", "verify", "complete"}:
+        ready = {"auth_state": "ready", "source": source.to_dict()}
+        ready["verified" if action == "verify" else "authenticated"] = True
+        if flow == "tianyicloud/pc-qr":
+            ready.update(experimental=True, login_mode="pc_qr")
+        return api_response(data=ready)
+    if action == "poll" and auth_state in {"oauth_failed", "qr_expired", "qr_canceled", "device_limit"}:
+        return api_response(data={
+            "authenticated": False, "auth_state": auth_state,
+            "pending_reason": auth_state, "source": source.to_dict(),
+        })
+    if not has_live_auth_session(source, user, flow):
+        state = "oauth_failed" if flow.endswith("/oauth") else "qr_expired"
+        if action == "poll":
+            return api_response(data={
+                "authenticated": False, "auth_state": state,
+                "pending_reason": "authorization_expired", "source": source.to_dict(),
+            })
+        return api_error(code=40061, msg="Authorization expired. Restart authorization.")
+    if action == "complete" and config.get("oauth_callback_mode") != "oob":
+        return api_error(code=40061, msg="Complete authorization through the provider callback.")
+    return None
 
 
 def _normalize_relative_path(path_value):
@@ -120,7 +314,15 @@ def _get_json_payload():
     return get_json_object_payload()
 
 
+def _personal_provider_error(error):
+    if error.code >= 500:
+        return api_error(code=error.code, msg="Cloud storage request failed", http_status=502)
+    return api_error(code=error.code, msg="Cloud storage request could not be completed")
+
+
 def _managed_alist_error_response(error):
+    if _personal_storage_request():
+        return _personal_provider_error(error)
     http_status = 502 if error.code >= 500 else 400
     return api_error(code=error.code, msg=error.message, http_status=http_status)
 
@@ -139,7 +341,7 @@ def _load_managed_source(payload, source_type, display_name):
     source_id, error_response = _parse_source_id(payload)
     if error_response:
         return None, None, error_response
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return source_id, None, api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != source_type:
@@ -285,12 +487,12 @@ def _build_123pan_source_config(state, auth_state):
 
 def _find_managed_source_by_oauth_state(source_type, oauth_state):
     normalized_state = str(oauth_state or "").strip()
-    if not normalized_state:
+    if not normalized_state or len(normalized_state) > 256:
         return None
-    for source in StorageSource.query.filter_by(type=source_type).all():
-        if str((source.config or {}).get("oauth_state") or "").strip() == normalized_state:
-            return source
-    return None
+    return StorageSource.query.filter(
+        StorageSource.type == source_type,
+        StorageSource.config["oauth_state"].as_string() == normalized_state,
+    ).one_or_none()
 
 
 def _oauth_html(title, message):
@@ -304,6 +506,7 @@ def _oauth_html(title, message):
             "</body></html>"
         ),
         content_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
 
 
@@ -325,7 +528,7 @@ def _complete_baidunetdisk_oauth_source(source, code):
     next_config.update(_build_baidunetdisk_source_config(login_state, auth_state='ready'))
     for key in ("oauth_state", "oauth_error", "oauth_callback_mode", "oauth_redirect_uri"):
         next_config.pop(key, None)
-    source.config = normalize_source_config('baidunetdisk', next_config)
+    source.config = _managed_config('baidunetdisk', next_config)
     db.session.commit()
     old_storage_deleted = _delete_replaced_runtime_storage(
         client,
@@ -378,13 +581,13 @@ def _scan_background_task(app, source_id=None, root_path=None, content_type=None
 
 @storage_bp.route('/storage/sources', methods=['GET'])
 def list_sources():
-    sources = StorageSource.query.all()
+    sources = _source_query().all()
     return api_response(data=[source.to_dict() for source in sources])
 
 
 @storage_bp.route('/storage/sources/<int:id>', methods=['GET'])
 def get_source(id):
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     return api_response(data=source.to_dict())
@@ -392,14 +595,30 @@ def get_source(id):
 
 @storage_bp.route('/storage/sources/<int:id>/health', methods=['GET'])
 def get_source_health(id):
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
-    return api_response(data=source.to_dict(include_health=True))
+    data = source.to_dict(include_health=True)
+    if _personal_storage_request():
+        health = data.get("health") or {}
+        health.pop("error", None)
+        if health.get("status") == "offline" and health.get("reason") != "device_limit":
+            health["message"] = "Cloud storage unavailable"
+    return api_response(data=data)
 
 
 @storage_bp.after_request
-def prevent_offline_response_caching(response):
+def prevent_storage_response_caching(response):
+    if is_user_management_enabled():
+        response.cache_control.no_store = True
+        flow, _ = _managed_route()
+        if flow and _personal_storage_request() and response.is_json:
+            payload = response.get_json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                for key in ("replaced_alist_storage_id", "replaced_openlist_storage_id"):
+                    data.pop(key, None)
+                response.set_data(current_app.json.dumps(payload))
     if request.endpoint in {"storage.create_magnet_offline_download", "storage.set_source_offline_owner"}:
         response.cache_control.no_store = True
     return response
@@ -480,14 +699,21 @@ def set_source_offline_owner(id):
     return api_response(data={"source_id": source.id, "owner_user_id": source.owner_user_id})
 
 
+def _available_provider_types():
+    provider_types = list_supported_source_types()
+    if _personal_storage_request():
+        return [provider for provider in provider_types if provider["type"] in PERSONAL_SOURCE_TYPES]
+    return provider_types
+
+
 @storage_bp.route('/storage/provider-types', methods=['GET'])
 def list_provider_types():
-    return api_response(data=list_supported_source_types())
+    return api_response(data=_available_provider_types())
 
 
 @storage_bp.route('/storage/capabilities', methods=['GET'])
 def list_capabilities():
-    provider_types = list_supported_source_types()
+    provider_types = _available_provider_types()
     return api_response(data={
         "supported_types": [item["type"] for item in provider_types],
         "items": [
@@ -556,11 +782,11 @@ def start_managed_guangyapan_sms():
             root_path=root_path,
             captcha_token=captcha_token,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             'guangyapan',
             _build_guangyapan_source_config(storage_state, auth_state='sms_pending'),
         )
-        source = StorageSource(name=name, type='guangyapan', config=source_config)
+        source = _new_managed_source(name=name, source_type='guangyapan', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -578,7 +804,7 @@ def start_managed_guangyapan_sms():
                 ManagedAListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed AList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -586,7 +812,7 @@ def start_managed_guangyapan_sms():
                 ManagedAListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed AList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Start managed GuangYaPan SMS failed error=%s", e)
+        logger.error("Start managed GuangYaPan SMS failed error_type=%s", type(e).__name__)
         return api_error(code=50016, msg="Start GuangYaPan SMS login failed", http_status=500)
 
 
@@ -623,7 +849,7 @@ def restart_managed_guangyapan_sms():
         )
         next_config = dict(source_config)
         next_config.update(_build_guangyapan_source_config(storage_state, auth_state='sms_pending'))
-        source.config = normalize_source_config('guangyapan', next_config)
+        source.config = _managed_config('guangyapan', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -650,7 +876,7 @@ def restart_managed_guangyapan_sms():
                 ManagedAListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed AList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -658,7 +884,7 @@ def restart_managed_guangyapan_sms():
                 ManagedAListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed AList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed GuangYaPan SMS failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed GuangYaPan SMS failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50016, msg="Restart GuangYaPan SMS login failed", http_status=500)
 
 
@@ -677,7 +903,7 @@ def verify_managed_guangyapan_sms():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != 'guangyapan':
@@ -696,7 +922,7 @@ def verify_managed_guangyapan_sms():
             "mount_path": verified_state["mount_path"],
             "auth_state": "ready",
         })
-        source.config = normalize_source_config('guangyapan', next_config)
+        source.config = _managed_config('guangyapan', next_config)
         db.session.commit()
         return api_response(data={
             "verified": True,
@@ -708,10 +934,10 @@ def verify_managed_guangyapan_sms():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Verify managed GuangYaPan SMS failed source_id=%s error=%s", source_id, e)
+        logger.error("Verify managed GuangYaPan SMS failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50017, msg="Verify GuangYaPan SMS login failed", http_status=500)
 
 
@@ -732,11 +958,11 @@ def start_managed_tianyicloud_qr():
             root_folder_id=root_folder_id,
             cloud_type=cloud_type,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             'tianyicloud',
             _build_tianyicloud_source_config(storage_state, auth_state='qr_pending'),
         )
-        source = StorageSource(name=name, type='tianyicloud', config=source_config)
+        source = _new_managed_source(name=name, source_type='tianyicloud', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -756,7 +982,7 @@ def start_managed_tianyicloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -764,7 +990,7 @@ def start_managed_tianyicloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Start managed TianYiCloud QR failed error=%s", e)
+        logger.error("Start managed TianYiCloud QR failed error_type=%s", type(e).__name__)
         return api_error(code=50018, msg="Start TianYiCloud QR login failed", http_status=500)
 
 
@@ -793,8 +1019,9 @@ def restart_managed_tianyicloud_qr():
             cloud_type=cloud_type,
         )
         next_config = dict(source_config)
+        next_config.pop("login_mode", None)
         next_config.update(_build_tianyicloud_source_config(storage_state, auth_state='qr_pending'))
-        source.config = normalize_source_config('tianyicloud', next_config)
+        source.config = _managed_config('tianyicloud', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -823,7 +1050,7 @@ def restart_managed_tianyicloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -831,7 +1058,7 @@ def restart_managed_tianyicloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed TianYiCloud QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed TianYiCloud QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50018, msg="Restart TianYiCloud QR login failed", http_status=500)
 
 
@@ -847,7 +1074,7 @@ def poll_managed_tianyicloud_qr():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != 'tianyicloud':
@@ -880,7 +1107,7 @@ def poll_managed_tianyicloud_qr():
             "cloud_type": login_state.get("cloud_type") or source_config.get("cloud_type") or "personal",
             "root_folder_id": str(login_state.get("root_folder_id") or source_config.get("root_folder_id") or ""),
         })
-        source.config = normalize_source_config('tianyicloud', next_config)
+        source.config = _managed_config('tianyicloud', next_config)
         db.session.commit()
         return api_response(data={
             "authenticated": True,
@@ -892,10 +1119,10 @@ def poll_managed_tianyicloud_qr():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Poll managed TianYiCloud QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Poll managed TianYiCloud QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50019, msg="Poll TianYiCloud QR login failed", http_status=500)
 
 
@@ -917,11 +1144,11 @@ def start_managed_tianyicloud_pc_qr_experimental():
             cloud_type=cloud_type,
         )
         auth_state = storage_state.get("auth_state") or "qr_pending"
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             'tianyicloud',
             _build_tianyicloud_source_config(storage_state, auth_state=auth_state),
         )
-        source = StorageSource(name=name, type='tianyicloud', config=source_config)
+        source = _new_managed_source(name=name, source_type='tianyicloud', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -943,7 +1170,7 @@ def start_managed_tianyicloud_pc_qr_experimental():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList PC QR storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -951,7 +1178,7 @@ def start_managed_tianyicloud_pc_qr_experimental():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList PC QR storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Start managed TianYiCloud PC QR failed error=%s", e)
+        logger.error("Start managed TianYiCloud PC QR failed error_type=%s", type(e).__name__)
         return api_error(code=50018, msg="Start TianYiCloud PC QR login failed", http_status=500)
 
 
@@ -982,7 +1209,7 @@ def restart_managed_tianyicloud_pc_qr_experimental():
         auth_state = storage_state.get("auth_state") or "qr_pending"
         next_config = dict(source_config)
         next_config.update(_build_tianyicloud_source_config(storage_state, auth_state=auth_state))
-        source.config = normalize_source_config('tianyicloud', next_config)
+        source.config = _managed_config('tianyicloud', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -1013,7 +1240,7 @@ def restart_managed_tianyicloud_pc_qr_experimental():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList PC QR storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1021,7 +1248,7 @@ def restart_managed_tianyicloud_pc_qr_experimental():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList PC QR storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed TianYiCloud PC QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed TianYiCloud PC QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50018, msg="Restart TianYiCloud PC QR login failed", http_status=500)
 
 
@@ -1046,7 +1273,7 @@ def poll_managed_tianyicloud_pc_qr_experimental():
             if auth_state != source_config.get("auth_state"):
                 next_config = dict(source_config)
                 next_config["auth_state"] = auth_state
-                source.config = normalize_source_config('tianyicloud', next_config)
+                source.config = _managed_config('tianyicloud', next_config)
                 db.session.commit()
             data = {
                 "experimental": True,
@@ -1070,7 +1297,7 @@ def poll_managed_tianyicloud_pc_qr_experimental():
             "root_folder_id": str(login_state.get("root_folder_id") or source_config.get("root_folder_id") or ""),
             "login_mode": "pc_qr",
         })
-        source.config = normalize_source_config('tianyicloud', next_config)
+        source.config = _managed_config('tianyicloud', next_config)
         db.session.commit()
         return api_response(data={
             "experimental": True,
@@ -1084,10 +1311,10 @@ def poll_managed_tianyicloud_pc_qr_experimental():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Poll managed TianYiCloud PC QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Poll managed TianYiCloud PC QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50019, msg="Poll TianYiCloud PC QR login failed", http_status=500)
 
 
@@ -1111,11 +1338,11 @@ def start_managed_115cloud_qr():
             qrcode_source=qrcode_source,
         )
         auth_state = storage_state.get("auth_state") or "qr_pending"
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             '115cloud',
             _build_115cloud_source_config(storage_state, auth_state=auth_state),
         )
-        source = StorageSource(name=name, type='115cloud', config=source_config)
+        source = _new_managed_source(name=name, source_type='115cloud', config=source_config)
         db.session.add(source)
         db.session.commit()
         data = {
@@ -1137,7 +1364,7 @@ def start_managed_115cloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1145,7 +1372,7 @@ def start_managed_115cloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Start managed 115 Cloud QR failed error=%s", e)
+        logger.error("Start managed 115 Cloud QR failed error_type=%s", type(e).__name__)
         return api_error(code=50022, msg="Start 115 Cloud QR login failed", http_status=500)
 
 
@@ -1180,7 +1407,7 @@ def restart_managed_115cloud_qr():
         auth_state = storage_state.get("auth_state") or "qr_pending"
         next_config = dict(source_config)
         next_config.update(_build_115cloud_source_config(storage_state, auth_state=auth_state))
-        source.config = normalize_source_config('115cloud', next_config)
+        source.config = _managed_config('115cloud', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -1211,7 +1438,7 @@ def restart_managed_115cloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1219,7 +1446,7 @@ def restart_managed_115cloud_qr():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed 115 Cloud QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed 115 Cloud QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50022, msg="Restart 115 Cloud QR login failed", http_status=500)
 
 
@@ -1235,7 +1462,7 @@ def poll_managed_115cloud_qr():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != '115cloud':
@@ -1272,7 +1499,7 @@ def poll_managed_115cloud_qr():
                     or ManagedOpenListClient.DEFAULT_115_QRCODE_SOURCE
                 ),
             })
-            source.config = normalize_source_config('115cloud', next_config)
+            source.config = _managed_config('115cloud', next_config)
             db.session.commit()
             data = {
                 "authenticated": False,
@@ -1302,7 +1529,7 @@ def poll_managed_115cloud_qr():
         })
         for key in ("qr_uid", "qr_sign", "qr_time"):
             next_config.pop(key, None)
-        source.config = normalize_source_config('115cloud', next_config)
+        source.config = _managed_config('115cloud', next_config)
         db.session.commit()
         return api_response(data={
             "authenticated": True,
@@ -1314,10 +1541,10 @@ def poll_managed_115cloud_qr():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Poll managed 115 Cloud QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Poll managed 115 Cloud QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50023, msg="Poll 115 Cloud QR login failed", http_status=500)
 
 
@@ -1339,11 +1566,11 @@ def start_managed_aliyundrive_qr():
             drive_type=drive_type,
             alipan_type=alipan_type,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             'aliyundrive',
             _build_aliyundrive_source_config(login_state, auth_state='qr_pending'),
         )
-        source = StorageSource(name=name, type='aliyundrive', config=source_config)
+        source = _new_managed_source(name=name, source_type='aliyundrive', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -1361,10 +1588,10 @@ def start_managed_aliyundrive_qr():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Start managed Aliyundrive QR failed error=%s", e)
+        logger.error("Start managed Aliyundrive QR failed error_type=%s", type(e).__name__)
         return api_error(code=50024, msg="Start Aliyundrive QR login failed", http_status=500)
 
 
@@ -1394,7 +1621,7 @@ def restart_managed_aliyundrive_qr():
         )
         next_config = dict(source_config)
         next_config.update(_build_aliyundrive_source_config(login_state, auth_state='qr_pending'))
-        source.config = normalize_source_config('aliyundrive', next_config)
+        source.config = _managed_config('aliyundrive', next_config)
         db.session.commit()
         return api_response(data={
             "qr_restarted": True,
@@ -1414,10 +1641,10 @@ def restart_managed_aliyundrive_qr():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Restart managed Aliyundrive QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed Aliyundrive QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50024, msg="Restart Aliyundrive QR login failed", http_status=500)
 
 
@@ -1433,7 +1660,7 @@ def poll_managed_aliyundrive_qr():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != 'aliyundrive':
@@ -1466,7 +1693,7 @@ def poll_managed_aliyundrive_qr():
             next_config = dict(source_config)
             next_config.update(_build_aliyundrive_source_config(login_state, auth_state=auth_state))
             next_config["qr_sid"] = qr_sid
-            source.config = normalize_source_config('aliyundrive', next_config)
+            source.config = _managed_config('aliyundrive', next_config)
             db.session.commit()
             data = {
                 "authenticated": False,
@@ -1482,7 +1709,7 @@ def poll_managed_aliyundrive_qr():
         next_config.update(_build_aliyundrive_source_config(login_state, auth_state='ready'))
         for key in ("qr_sid", "auth_provider"):
             next_config.pop(key, None)
-        source.config = normalize_source_config('aliyundrive', next_config)
+        source.config = _managed_config('aliyundrive', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -1504,10 +1731,10 @@ def poll_managed_aliyundrive_qr():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Poll managed Aliyundrive QR failed source_id=%s error=%s", source_id, e)
+        logger.error("Poll managed Aliyundrive QR failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50025, msg="Poll Aliyundrive QR login failed", http_status=500)
 
 
@@ -1529,11 +1756,11 @@ def start_managed_baidunetdisk_oauth():
             root_path=root_path,
             download_api=download_api,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             'baidunetdisk',
             _build_baidunetdisk_source_config(oauth_state, auth_state='oauth_pending'),
         )
-        source = StorageSource(name=name, type='baidunetdisk', config=source_config)
+        source = _new_managed_source(name=name, source_type='baidunetdisk', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -1554,10 +1781,10 @@ def start_managed_baidunetdisk_oauth():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Start managed Baidu Netdisk OAuth failed error=%s", e)
+        logger.error("Start managed Baidu Netdisk OAuth failed error_type=%s", type(e).__name__)
         return api_error(code=50026, msg="Start Baidu Netdisk OAuth failed", http_status=500)
 
 
@@ -1594,7 +1821,7 @@ def restart_managed_baidunetdisk_oauth():
         next_config = dict(source_config)
         next_config.update(_build_baidunetdisk_source_config(oauth_state, auth_state='oauth_pending'))
         next_config.pop("oauth_error", None)
-        source.config = normalize_source_config('baidunetdisk', next_config)
+        source.config = _managed_config('baidunetdisk', next_config)
         db.session.commit()
         return api_response(data={
             "oauth_restarted": True,
@@ -1617,10 +1844,10 @@ def restart_managed_baidunetdisk_oauth():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Restart managed Baidu Netdisk OAuth failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed Baidu Netdisk OAuth failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50026, msg="Restart Baidu Netdisk OAuth failed", http_status=500)
 
 
@@ -1636,7 +1863,7 @@ def poll_managed_baidunetdisk_oauth():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != 'baidunetdisk':
@@ -1681,7 +1908,7 @@ def complete_managed_baidunetdisk_oauth():
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != 'baidunetdisk':
@@ -1710,9 +1937,9 @@ def complete_managed_baidunetdisk_oauth():
             next_config = dict(source_config)
             next_config.update({
                 "auth_state": "oauth_failed",
-                "oauth_error": e.message,
+                "oauth_error": "Baidu Netdisk authorization failed",
             })
-            source.config = normalize_source_config('baidunetdisk', next_config)
+            source.config = _managed_config('baidunetdisk', next_config)
             db.session.commit()
         except Exception:
             db.session.rollback()
@@ -1720,10 +1947,10 @@ def complete_managed_baidunetdisk_oauth():
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Complete managed Baidu Netdisk OAuth failed source_id=%s error=%s", source_id, e)
+        logger.error("Complete managed Baidu Netdisk OAuth failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50027, msg="Complete Baidu Netdisk OAuth failed", http_status=500)
 
 
@@ -1736,24 +1963,43 @@ def callback_managed_baidunetdisk_oauth():
     if not source:
         return _oauth_html("Baidu Netdisk authorization failed", "OAuth state is invalid or expired"), 404
 
+    if is_user_management_enabled():
+        lock_error = _lock_source(source.id)
+        if lock_error is not None:
+            return lock_error
+        db.session.expire(source)
+        source = _find_managed_source_by_oauth_state('baidunetdisk', oauth_state)
+        if source is None:
+            return _oauth_html("Baidu Netdisk authorization failed", "OAuth state is invalid or expired"), 404
+        owner = db.session.get(User, source.owner_user_id) if source.owner_user_id else None
+        requester = get_current_user()
+        config = source.config or {}
+        if (
+            (requester is not None and requester.id != source.owner_user_id)
+            or config.get("auth_state") != "oauth_pending"
+            or config.get("oauth_callback_mode") != "redirect"
+            or not has_live_auth_session(source, owner, "baidunetdisk/oauth")
+        ):
+            return _oauth_html("Baidu Netdisk authorization failed", "OAuth state is invalid or expired"), 404
+
     source_config = source.config or {}
     try:
         if error:
             next_config = dict(source_config)
             next_config.update({
                 "auth_state": "oauth_failed",
-                "oauth_error": error,
+                "oauth_error": "Baidu Netdisk authorization was rejected",
             })
-            source.config = normalize_source_config('baidunetdisk', next_config)
+            source.config = _managed_config('baidunetdisk', next_config)
             db.session.commit()
-            return _oauth_html("Baidu Netdisk authorization failed", error), 400
+            return _oauth_html("Baidu Netdisk authorization failed", "Authorization was rejected"), 400
         if not code:
             next_config = dict(source_config)
             next_config.update({
                 "auth_state": "oauth_failed",
                 "oauth_error": "missing_authorization_code",
             })
-            source.config = normalize_source_config('baidunetdisk', next_config)
+            source.config = _managed_config('baidunetdisk', next_config)
             db.session.commit()
             return _oauth_html("Baidu Netdisk authorization failed", "Missing authorization code"), 400
 
@@ -1768,20 +2014,20 @@ def callback_managed_baidunetdisk_oauth():
             next_config = dict(source_config)
             next_config.update({
                 "auth_state": "oauth_failed",
-                "oauth_error": e.message,
+                "oauth_error": "Baidu Netdisk authorization failed",
             })
-            source.config = normalize_source_config('baidunetdisk', next_config)
+            source.config = _managed_config('baidunetdisk', next_config)
             db.session.commit()
         except Exception:
             db.session.rollback()
             logger.exception("Persist Baidu Netdisk OAuth failure failed source_id=%s", source.id)
-        return _oauth_html("Baidu Netdisk authorization failed", e.message), 502 if e.code >= 500 else 400
+        return _oauth_html("Baidu Netdisk authorization failed", "Authorization failed"), 502 if e.code >= 500 else 400
     except StorageProviderError as e:
         db.session.rollback()
         return _oauth_html("Baidu Netdisk authorization failed", e.message), 400
     except Exception as e:
         db.session.rollback()
-        logger.exception("Baidu Netdisk OAuth callback failed source_id=%s error=%s", source.id, e)
+        logger.error("Baidu Netdisk OAuth callback failed source_id=%s error_type=%s", source.id, type(e).__name__)
         return _oauth_html("Baidu Netdisk authorization failed", "Internal server error"), 500
 
 
@@ -1810,11 +2056,11 @@ def login_managed_123pan():
             root_folder_id=root_folder_id,
             platform=platform,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             '123pan',
             _build_123pan_source_config(storage_state, auth_state='ready'),
         )
-        source = StorageSource(name=name, type='123pan', config=source_config)
+        source = _new_managed_source(name=name, source_type='123pan', config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -1832,7 +2078,7 @@ def login_managed_123pan():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1840,7 +2086,7 @@ def login_managed_123pan():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Login managed 123Pan failed error=%s", e)
+        logger.error("Login managed 123Pan failed error_type=%s", type(e).__name__)
         return api_error(code=50028, msg="Login 123Pan failed", http_status=500)
 
 
@@ -1879,7 +2125,7 @@ def restart_managed_123pan_login():
         )
         next_config = dict(source_config)
         next_config.update(_build_123pan_source_config(storage_state, auth_state='ready'))
-        source.config = normalize_source_config('123pan', next_config)
+        source.config = _managed_config('123pan', next_config)
         db.session.commit()
         old_storage_deleted = _delete_replaced_runtime_storage(
             client,
@@ -1906,7 +2152,7 @@ def restart_managed_123pan_login():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1914,7 +2160,7 @@ def restart_managed_123pan_login():
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed 123Pan login failed source_id=%s error=%s", source_id, e)
+        logger.error("Restart managed 123Pan login failed source_id=%s error_type=%s", source_id, type(e).__name__)
         return api_error(code=50028, msg="Restart 123Pan login failed", http_status=500)
 
 
@@ -1935,11 +2181,11 @@ def _start_managed_quark_uc_qr(source_type):
             root_folder_id=root_folder_id,
             link_method=QUARK_UC_OPENLIST_LINK_METHOD,
         )
-        source_config = normalize_source_config(
+        source_config = _managed_config(
             source_type,
             _build_quark_uc_source_config(storage_state, auth_state='qr_pending'),
         )
-        source = StorageSource(name=name, type=source_type, config=source_config)
+        source = _new_managed_source(name=name, source_type=source_type, config=source_config)
         db.session.add(source)
         db.session.commit()
         return api_response(data={
@@ -1959,7 +2205,7 @@ def _start_managed_quark_uc_qr(source_type):
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -1967,7 +2213,7 @@ def _start_managed_quark_uc_qr(source_type):
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Start managed %s QR failed error=%s", provider_meta["display_name"], e)
+        logger.error("Start managed %s QR failed error_type=%s", provider_meta["display_name"], type(e).__name__)
         return api_error(code=50020, msg=f"Start {provider_meta['display_name']} QR login failed", http_status=500)
 
 
@@ -1983,7 +2229,7 @@ def _restart_managed_quark_uc_qr(source_type):
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != source_type:
@@ -2005,12 +2251,10 @@ def _restart_managed_quark_uc_qr(source_type):
     old_storage_deleted = False
     try:
         client = ManagedOpenListClient()
-        if old_storage_id:
+        replace_before_create = not _personal_storage_request() or source_config.get("auth_state") == "device_limit"
+        if old_storage_id and replace_before_create:
             old_storage_deleted = _delete_replaced_runtime_storage(
-                client,
-                provider_meta["display_name"],
-                source_id,
-                old_storage_id,
+                client, provider_meta["display_name"], source_id, old_storage_id,
             )
         storage_state = client.create_quark_uc_tv_storage(
             kind=source_type,
@@ -2019,8 +2263,16 @@ def _restart_managed_quark_uc_qr(source_type):
         )
         next_config = dict(source_config)
         next_config.update(_build_quark_uc_source_config(storage_state, auth_state='qr_pending'))
-        source.config = normalize_source_config(source_type, next_config)
+        source.config = _managed_config(source_type, next_config)
         db.session.commit()
+        if old_storage_id and not replace_before_create:
+            old_storage_deleted = _delete_replaced_runtime_storage(
+                client,
+                provider_meta["display_name"],
+                source_id,
+                old_storage_id,
+                storage_state["storage_id"],
+            )
         return api_response(data={
             "qr_restarted": True,
             "qr_started": True,
@@ -2041,7 +2293,7 @@ def _restart_managed_quark_uc_qr(source_type):
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
         if storage_state and storage_state.get("storage_id"):
@@ -2049,7 +2301,7 @@ def _restart_managed_quark_uc_qr(source_type):
                 ManagedOpenListClient().delete_storage(storage_state["storage_id"])
             except Exception:
                 logger.exception("Rollback managed OpenList storage failed id=%s", storage_state.get("storage_id"))
-        logger.exception("Restart managed %s QR failed source_id=%s error=%s", provider_meta["display_name"], source_id, e)
+        logger.error("Restart managed %s QR failed source_id=%s error_type=%s", provider_meta["display_name"], source_id, type(e).__name__)
         return api_error(code=50020, msg=f"Restart {provider_meta['display_name']} QR login failed", http_status=500)
 
 
@@ -2085,7 +2337,7 @@ def _poll_managed_quark_uc_qr(source_type):
     except (TypeError, ValueError):
         return api_error(code=40036, msg="Invalid field type: source_id should be integer")
 
-    source = db.session.get(StorageSource, source_id)
+    source = _source_by_id(source_id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
     if source.type != source_type:
@@ -2103,7 +2355,7 @@ def _poll_managed_quark_uc_qr(source_type):
             if auth_state == "device_limit":
                 next_config = dict(source_config)
                 next_config["auth_state"] = "device_limit"
-                source.config = normalize_source_config(source_type, next_config)
+                source.config = _managed_config(source_type, next_config)
                 db.session.commit()
             data = {
                 "authenticated": False,
@@ -2126,7 +2378,7 @@ def _poll_managed_quark_uc_qr(source_type):
             "cloud_root_path": login_state.get("cloud_root_path") or source_config.get("cloud_root_path") or "/",
             "root_folder_id": str(login_state.get("root_folder_id") or source_config.get("root_folder_id") or "0"),
         })
-        source.config = normalize_source_config(source_type, next_config)
+        source.config = _managed_config(source_type, next_config)
         db.session.commit()
         return api_response(data={
             "authenticated": True,
@@ -2138,10 +2390,10 @@ def _poll_managed_quark_uc_qr(source_type):
         return _managed_alist_error_response(e)
     except StorageProviderError as e:
         db.session.rollback()
-        return api_error(code=e.code, msg=e.message)
+        return _personal_provider_error(e) if _personal_storage_request() else api_error(code=e.code, msg=e.message)
     except Exception as e:
         db.session.rollback()
-        logger.exception("Poll managed %s QR failed source_id=%s error=%s", provider_meta["display_name"], source_id, e)
+        logger.error("Poll managed %s QR failed source_id=%s error_type=%s", provider_meta["display_name"], source_id, type(e).__name__)
         return api_error(code=50021, msg=f"Poll {provider_meta['display_name']} QR login failed", http_status=500)
 
 
@@ -2158,19 +2410,30 @@ def poll_managed_uctv_qr():
 @storage_bp.route('/storage/sources/<int:id>', methods=['PATCH'])
 def update_storage_source(id):
     """v1.9.0 新增: 更新存储源配置 (支持 name, config 修改)。"""
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
 
     payload = _get_json_payload()
     if not payload:
         return api_error(code=40000, msg="No input data")
+    if _personal_storage_request():
+        # Older clients include the existing type and display config when renaming.
+        current = source.to_dict()
+        if (
+            set(payload) - {"name", "type", "config"}
+            or payload.get("type", current["type"]) != current["type"]
+            or payload.get("config", current["config"]) != current["config"]
+        ):
+            return api_error(code=40310, msg="Only the source name can be updated here", http_status=403)
+        payload = {"name": payload["name"]} if "name" in payload else {}
 
     try:
         guards = source.get_mutation_guards()
         current_type = normalize_source_type(source.type)
         if 'name' in payload:
-            name = (payload.get('name') or '').strip()
+            raw_name = payload.get('name')
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
             if not name:
                 return api_error(code=40038, msg="Invalid field value: name cannot be empty")
             source.name = name
@@ -2218,11 +2481,17 @@ def delete_source(id):
         return api_error(code=40041, msg="Invalid field value: keepMetadata should be boolean")
     if keep_metadata is None:
         keep_metadata = request.args.get('keep_metadata', 'false').lower() == 'true'
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
 
     guards = source.get_mutation_guards()
+    if guards["has_dependents"] and _personal_storage_request():
+        owner_id = source.owner_user_id
+        if any(getattr(binding.library, "owner_user_id", None) != owner_id for binding in source.library_bindings):
+            return api_error(code=40962, msg="Source is bound to a library managed by another account", http_status=409)
+        # Preserve shared movie metadata and detach this account's mount.
+        keep_metadata = True
     if guards["has_dependents"] and not keep_metadata:
         try:
             verify_vault_pin(payload, audit_action="storage.source.delete.verify_pin")
@@ -2238,9 +2507,23 @@ def delete_source(id):
     elif source.type in {'tianyicloud', '115cloud', 'aliyundrive', 'baidunetdisk', '123pan', 'quarktv', 'uctv'}:
         managed_storage_id = (source.config or {}).get('openlist_storage_id')
         managed_client_class = ManagedOpenListClient
+    if managed_storage_id and _personal_storage_request():
+        try:
+            managed_client_class().delete_storage(managed_storage_id)
+        except ManagedAListError as error:
+            if error.code != 40462:
+                return _managed_alist_error_response(error)
+        except Exception:
+            logger.error("Delete managed storage runtime entry failed source_id=%s", id)
+            return api_error(code=50262, msg="Cloud storage request failed", http_status=502)
+        managed_storage_id = None
+
     success, msg = scanner_adapter.delete_storage_source(id, keep_metadata)
     if not success:
-        return api_error(code=40003, msg=msg, http_status=404 if 'not found' in msg else 500)
+        return api_error(
+            code=40003, msg="Source deletion failed" if _personal_storage_request() else msg,
+            http_status=404 if "not found" in msg else 500,
+        )
 
     if managed_storage_id:
         try:
@@ -2259,10 +2542,13 @@ def scan_specific_source(id):
     if not scanner_engine.try_start_scan():
         return api_error(code=42900, msg="Scanner is busy", http_status=429)
 
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         scanner_engine.finish_scan()
         return api_error(code=40402, msg="Source not found", http_status=404)
+    if is_user_management_enabled() and is_personal_cloud_source(source):
+        scanner_engine.finish_scan()
+        return api_error(code=40323, msg="Personal cloud sources require a personal library", http_status=403)
 
     content_type = payload.get('content_type')
     scrape_enabled, ok = _coerce_bool(payload.get('scrape_enabled'), default=True)
@@ -2300,16 +2586,19 @@ def scan_specific_source(id):
 @storage_bp.route('/storage/sources/<int:id>/browse', methods=['GET'])
 def browse_storage_source(id):
     """浏览已保存存储源的目录，主要用于资源库绑定时选择 root_path。"""
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
 
-    target_path = _normalize_relative_path(request.args.get('path'))
+    path_value = request.args.get("path")
     dirs_only, ok = _coerce_bool(request.args.get('dirs_only'), default=True)
     if not ok:
         return api_error(code=40041, msg="Invalid query value: dirs_only should be boolean")
 
+    target_path = _normalize_relative_path(path_value)
     try:
+        if _personal_storage_request():
+            target_path = validated_cloud_path(path_value)
         provider = provider_factory.get_provider(source)
         items = _list_directory_or_invalid(provider, target_path)
         return api_response(data={
@@ -2321,25 +2610,26 @@ def browse_storage_source(id):
     except Exception as e:
         err_msg = str(e)
         logger.exception("Browse storage source failed source_id=%s path=%s error=%s", id, target_path, e)
-        return api_error(code=50002, msg=f"Browse failed: {err_msg}", http_status=500)
+        return api_error(code=50002, msg="Browse failed" if _personal_storage_request() else f"Browse failed: {err_msg}", http_status=500)
 
 
 @storage_bp.route('/storage/sources/<int:id>/refresh', methods=['POST'])
 def refresh_storage_source_directory(id):
     """刷新支持目录缓存的已保存存储源目录，不触发扫描或刮削。"""
-    source = db.session.get(StorageSource, id)
+    source = _source_by_id(id)
     if not source:
         return api_error(code=40402, msg="Source not found", http_status=404)
 
     payload = _get_json_payload()
-    target_path = _normalize_relative_path(
-        payload.get('path') or payload.get('target_path') or payload.get('root_path')
-    )
+    path_value = payload.get("path") or payload.get("target_path") or payload.get("root_path")
     dirs_only, ok = _coerce_bool(payload.get('dirs_only'), default=False)
     if not ok:
         return api_error(code=40041, msg="Invalid field value: dirs_only should be boolean")
 
+    target_path = _normalize_relative_path(path_value)
     try:
+        if _personal_storage_request():
+            target_path = validated_cloud_path(path_value)
         provider = provider_factory.get_provider(source)
         items = provider.refresh_directory(target_path)
         return api_response(data={
@@ -2353,7 +2643,7 @@ def refresh_storage_source_directory(id):
     except Exception as e:
         err_msg = str(e)
         logger.exception("Refresh storage source failed source_id=%s path=%s error=%s", id, target_path, e)
-        return api_error(code=50015, msg=f"Refresh failed: {err_msg}", http_status=500)
+        return api_error(code=50015, msg="Refresh failed" if _personal_storage_request() else f"Refresh failed: {err_msg}", http_status=500)
 
 
 @storage_bp.route('/storage/preview', methods=['POST'])

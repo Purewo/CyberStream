@@ -107,6 +107,14 @@ class SMBProvider(StorageProvider):
         except Exception:
             return False
 
+    def file_exists(self, relative_path):
+        connection = self._connect()
+        try:
+            attrs = connection.getAttributes(self.share, self._remote_path(relative_path), timeout=self.timeout)
+            return not self._is_directory(attrs)
+        finally:
+            self._close(connection)
+
     def health_check(self, relative_path=''):
         path = self._clean_relative_path(relative_path)
         try:

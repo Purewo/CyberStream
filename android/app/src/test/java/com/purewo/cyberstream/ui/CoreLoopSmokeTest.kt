@@ -1,5 +1,6 @@
 package com.purewo.cyberstream.ui
 
+import com.purewo.cyberstream.Gate
 import android.app.Application
 import android.content.ComponentName
 import android.graphics.Bitmap
@@ -64,7 +65,9 @@ import com.purewo.cyberstream.AppViewModel
 import com.purewo.cyberstream.PlaybackViewModel
 import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.Resource
+import com.purewo.cyberstream.data.StorageFolder
 import com.purewo.cyberstream.player.PlayerActivity
+import com.purewo.cyberstream.ui.screens.StorageBrowseViewModel
 import com.purewo.cyberstream.ui.screens.wideColumns
 import com.purewo.cyberstream.ui.theme.CyberSkins
 import kotlinx.coroutines.runBlocking
@@ -119,9 +122,16 @@ class CoreLoopSmokeTest {
     @Volatile private var signedIn = false
     @Volatile private var role = "user"
     @Volatile private var bound = false
+    @Volatile private var userId = 1
+    /** 专辑的归属账号，null 时后端不返回该字段。 */
+    @Volatile private var libraryOwner: Int? = null
+    @Volatile private var bindingFails = false
+    private val bindings: MutableList<JSONObject> = Collections.synchronizedList(mutableListOf())
+    private val created: MutableList<JSONObject> = Collections.synchronizedList(mutableListOf())
     /** 非空时代替默认的两季三集。 */
     @Volatile private var longSeason = false
     @Volatile private var reachable = false
+    @Volatile private var brokenSeason = false
     @Volatile private var scanned = false
     private val added: MutableList<String> = Collections.synchronizedList(mutableListOf())
     @Volatile private var watched = true
@@ -148,6 +158,19 @@ class CoreLoopSmokeTest {
             builder.body(image(path).toResponseBody("image/png".toMediaType())).build()
         } else {
             if (path == "/v1/auth/login") signedIn = true
+            if (path == "/v1/auth/logout") signedIn = false
+            if (request.method == "POST" && path == "/v1/libraries") {
+                val library = JSONObject(Buffer().also(requireNotNull(request.body)::writeTo).readUtf8())
+                created += library
+                return@Interceptor builder.code(201)
+                    .body("""{"code":200,"msg":"ok","data":{"id":31,"name":"${library.getString("name")}","owner_user_id":$userId}}"""
+                        .toResponseBody("application/json".toMediaType())).build()
+            }
+            if (path == "/v1/libraries/31/sources") bindings += JSONObject(Buffer().also(requireNotNull(request.body)::writeTo).readUtf8())
+            if (path == "/v1/libraries/31/sources" && bindingFails) {
+                return@Interceptor builder.code(400)
+                    .body("""{"code":40015,"msg":"Invalid path","data":null}""".toResponseBody("application/json".toMediaType())).build()
+            }
             if (path.startsWith("/v1/user/favorites/") && request.method != "GET") favorite = request.method == "POST"
             if (path == "/v1/user/password" && "wrong" in requireNotNull(request.body).let { Buffer().also(it::writeTo).readUtf8() }) {
                 return@Interceptor builder.code(403)
@@ -155,6 +178,10 @@ class CoreLoopSmokeTest {
                     .build()
             }
             if (request.method == "POST" && path == "/v1/libraries/lib/sources") bound = true
+            if (request.url.queryParameter("season") == "2" && brokenSeason) {
+                return@Interceptor builder.code(503)
+                    .body("""{"code":50300,"msg":"busy","data":null}""".toResponseBody("application/json".toMediaType())).build()
+            }
             if (path == "/v1/storage/preview" && !reachable) {
                 return@Interceptor builder.code(400)
                     .body("""{"code":40015,"msg":"Invalid preview path","data":null}""".toResponseBody("application/json".toMediaType()))
@@ -172,7 +199,7 @@ class CoreLoopSmokeTest {
                         .toResponseBody("application/json".toMediaType()),
                 ).build()
             }
-            builder.body("""{"code":200,"msg":"ok","data":${data(path)}}""".toResponseBody("application/json".toMediaType())).build()
+            builder.body("""{"code":200,"msg":"ok","data":${data(path, request.url.queryParameter("season"))}}""".toResponseBody("application/json".toMediaType())).build()
         }
     }
 
@@ -200,14 +227,14 @@ class CoreLoopSmokeTest {
         "overview":"一支小队穿越荒漠寻找失落的信号，途中发现城市的灯光从未真正熄灭。","poster_asset_url":"/api/v1/image/$id",
         "backdrop_asset_url":"/api/v1/image/wide-$id"$extra}"""
 
-    private fun data(path: String): String {
+    private fun data(path: String, season: String?): String {
         val list = listOf("夜航星", "霓虹之下", "回声海岸", "零号档案", "长夜将明", "风暴边界", "静默轨道")
             .mapIndexed { i, title -> movie("m$i", title, if (i % 2 == 0) "4K" else "HD") }.joinToString(",")
         val technical = """{"flag_is_4k":true,"flag_is_dolby_vision":true,"flag_is_remux":true,"video_codec_label":"HEVC",
             "audio_summary_label":"Dolby TrueHD 7.1 Atmos","extra_tags":["x265","IMAX"]}"""
         return when {
             path.startsWith("/v1/auth/me") || path == "/v1/auth/login" ->
-                """{"user_management_enabled":true,"authenticated":$signedIn,"role":"$role","user":{"id":1,"username":"neo"}}"""
+                """{"user_management_enabled":true,"authenticated":$signedIn,"role":"$role","user":{"id":$userId,"username":"neo"}}"""
             path == "/v1/auth/playback-ticket" -> """{"ticket":"test-ticket","ttl":3600}"""
             path == "/v1/homepage" ->
                 """{"hero":{"movie":${movie("m0", "夜航星", "4K")}},"sections":[{"key":"a","title":"科幻","genre":"科幻","items":[$list]}]}"""
@@ -226,18 +253,21 @@ class CoreLoopSmokeTest {
                 """{"items":[{"id":"sp","season":1,"episode":-1,"size_bytes":900000000,"resource_info":{"display":{"title":"S01E-1","episode_label":"S01E-1","has_manual_metadata":false},"file":{"filename":"幕后花絮.mkv"}}},$items,{"id":"e6b","season":1,"episode":6,"size_bytes":4000000000}],
                 "groups":{"seasons":[{"season":1,"display_title":"第 1 季","resource_ids":["sp",${(1..40).joinToString(",") { "\"e$it\"" }},"e6b"]}]}}"""
             }
-            path.endsWith("/resources") ->
-                """{"items":[{"id":"e1","season":1,"episode":1,"size_bytes":19756849562,"resource_info":{"technical":$technical}},{"id":"e2","season":1,"episode":2,"size_bytes":19756849562,"resource_info":{"technical":$technical}},
-                {"id":"e3","season":2,"episode":1}],
+            path.endsWith("/resources") -> {
+                val first = """{"id":"e1","season":1,"episode":1,"size_bytes":19756849562,"resource_info":{"technical":$technical}},{"id":"e2","season":1,"episode":2,"size_bytes":19756849562,"resource_info":{"technical":$technical}}"""
+                val second = """{"id":"e3","season":2,"episode":1}"""
+                val items = when (season) { "1" -> first; "2" -> second; else -> "$first,$second" }
+                """{"items":[$items],"summary":{"selected_season":$season},
                 "groups":{"seasons":[{"season":1,"display_title":"第 1 季","resource_ids":["e1","e2"]},
                 {"season":2,"display_title":"第 2 季","resource_ids":["e3"]}]}}"""
+            }
             path == "/v1/user/history" && !watched -> """{"items":[]}"""
             path == "/v1/user/history" ->
                 """{"items":[{"resource_id":"e2","season":1,"episode":2,"position_sec":1260,"total_duration":2700,
                 "last_watched":"2026-01-02T10:00:00","movie":${movie("m0", "夜航星", "4K")}}]}"""
             path == "/v1/user/vault/status" -> """{"configured":true,"unlocked":$unlocked,"locked":false}"""
             path.startsWith("/v1/user/favorites/") -> """{"is_favorite":$favorite}"""
-            path == "/v1/libraries" -> """[{"id":"lib","name":"周末片单","movie_count":7}]"""
+            path == "/v1/libraries" -> """[{"id":"lib","name":"周末片单","movie_count":7,"owner_user_id":$libraryOwner}]"""
             path == "/v1/libraries/lib" -> {
                 val source = """{"id":"b1","source_id":2,"root_path":"/动画","source":{"name":"家里的 NAS"}}""".takeIf { bound }.orEmpty()
                 """{"id":"lib","name":"周末片单","description":"","sources":[$source]}"""
@@ -252,7 +282,7 @@ class CoreLoopSmokeTest {
             path == "/v1/storage/sources" && role == "admin" -> """[{"id":2,"name":"家里的 NAS","type":"webdav","display_name":"WebDAV"}]"""
             path.startsWith("/v1/storage/sources/") && path.endsWith("/browse") -> PREVIEW
             path.startsWith("/v1/storage") -> "[]"
-            path == "/v1/movies" || path.endsWith("/lib/movies") -> """{"items":[$list],"pagination":{"current_page":1,"total_pages":1}}"""
+            path == "/v1/movies" || path.endsWith("/lib/movies") || path == "/v1/libraries/31/movies" -> """{"items":[$list],"pagination":{"current_page":1,"total_pages":1}}"""
             else -> movie(
                 "m0", "夜航星", "4K",
                 ""","season_cards":[{"season":1,"poster_source":"season","has_distinct_poster":true,"poster_asset_url":"/api/v1/image/season1"},
@@ -558,7 +588,7 @@ class CoreLoopSmokeTest {
         val skins = compose.onNodeWithText("外观").assertIsDisplayed().bounds()
         assertTrue(history.right < root.width / 2 && skins.left >= root.width / 2)
         listOf("下载管理", "收藏与保险库").forEach { assertTrue(compose.onNodeWithText(it).bounds().right < root.width / 2) }
-        assertTrue(compose.onNodeWithText("连接与关于").bounds().left >= root.width / 2)
+        assertTrue(compose.onNodeWithText("连接与关于").performScrollTo().bounds().left >= root.width / 2)
 
         // 下载管理按两列排列，进行中时顶栏图标有状态提示。
         streamDelayMs = 1_500
@@ -704,6 +734,23 @@ class CoreLoopSmokeTest {
         awaitText("继续播放 第 2 集 · 21:00").performClick()
         awaitRequest { it == "POST /v1/auth/playback-ticket" }
         compose.waitUntil(15_000) { playback.launches.tryReceive().isSuccess }
+    }
+
+    @Test
+    fun seasonsLoadWhenSelectedAndCanBeRetried() {
+        brokenSeason = true
+        val (_, _, playback) = openDetail()
+        fun loads() = synchronized(requests) { requests.filter { "/resources" in it && "external" !in it } }
+        assertEquals(listOf("GET /v1/movies/m0/resources?season=1"), loads())
+        chooseSeason("第 2 季")
+        awaitText("播放资源加载失败")
+        // 新季没有取到时不能播放上一季的第一集。
+        compose.onNodeWithText("立即播放").assertDoesNotExist()
+        brokenSeason = false
+        compose.onNodeWithText("重试").performClick()
+        awaitText("立即播放").performClick()
+        assertEquals("e3", awaitSession(playback).getString("initialResourceId"))
+        assertTrue("${loads()}", loads().none { "season" !in it })
     }
 
     @Test
@@ -905,7 +952,8 @@ class CoreLoopSmokeTest {
     }
 
     @Test
-    fun onlyAdministratorsSeeAlbumManagement() {
+    fun sharedAlbumsAreReadOnlyForOtherAccounts() {
+        libraryOwner = 2
         openHome()
         tab("专辑")
         awaitText("周末片单").performClick()
@@ -913,7 +961,99 @@ class CoreLoopSmokeTest {
         compose.onNodeWithContentDescription("更多操作").assertDoesNotExist()
         compose.onNodeWithContentDescription("返回").performClick()
         awaitText("周末片单")
-        compose.onNodeWithContentDescription("新建专辑").assertDoesNotExist()
+        // 不能管理别人的专辑，但可以建自己的。
+        compose.onNodeWithContentDescription("新建专辑").assertIsDisplayed()
+    }
+
+    @Test
+    fun ownersManageTheirAlbumWithoutBeingAdministrators() {
+        libraryOwner = 1
+        openHome()
+        tab("专辑")
+        awaitText("周末片单").performClick()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        awaitText("专辑设置").performClick()
+        awaitText("添加目录").assertIsDisplayed()
+    }
+
+    @Test
+    fun userConnectsACloudDriveAndBuildsAnAlbumFromAFolder() {
+        openHome()
+        tab("我的")
+        awaitText("资源库").performScrollTo().performClick()
+        awaitText("还没有资源库")
+        screenshot("personal-storage-empty")
+        awaitText("添加资源库").performClick()
+        awaitText("夸克网盘 TV 版")
+        // 需要填写服务器地址的类型只给管理员。
+        compose.onNodeWithText("WebDAV").assertDoesNotExist()
+        compose.onNodeWithText("SMB 共享").assertDoesNotExist()
+        screenshot("personal-storage-kinds")
+        compose.onNodeWithText("夸克网盘 TV 版").performClick()
+        awaitText("生成二维码").performClick()
+        awaitText("已扫码，请在手机上确认登录")
+        scanned = true
+        awaitText("用整个资源库建专辑")
+        awaitText("动画").performClick()
+        awaitText("用当前目录建专辑").assertIsDisplayed()
+        screenshot("personal-folder")
+        assertTrue(requests.none { it.endsWith("/scan") || it == "POST /v1/libraries" })
+        assertEquals(1, requests.count { it.endsWith("/qr/start") })
+    }
+
+    /** Robolectric 中带输入框的对话框无法进入空闲，建专辑的流程直接由 ViewModel 驱动。 */
+    @Test
+    fun albumFromAFolderIsBoundThenScannedAndRolledBackOnFailure() {
+        val (container) = openHome()
+        val model = StorageBrowseViewModel(container, "9")
+        fun settle() = compose.waitUntil(15_000) { compose.waitForIdle(); !model.state.value.busy }
+        settle()
+        model.browser.open(StorageFolder("动画", "/动画"))
+        compose.waitUntil(15_000) { compose.waitForIdle(); !model.browser.state.value.loading }
+
+        model.createAlbum(" ")
+        assertEquals("请输入专辑名称", model.state.value.error)
+        assertTrue(created.isEmpty())
+
+        bindingFails = true
+        model.createAlbum("动画")
+        settle()
+        assertTrue(model.state.value.error.orEmpty().startsWith("目录读取失败"))
+        assertFalse(model.state.value.done)
+        assertEquals(1, requests.count { it == "DELETE /v1/libraries/31" })
+        assertTrue(requests.none { it.endsWith("/scan") })
+
+        bindingFails = false
+        model.createAlbum(" 动画 ")
+        settle()
+        assertTrue(model.state.value.done)
+        assertEquals("31", model.state.value.created?.id)
+        assertEquals("动画", created.last().getString("name"))
+        assertEquals("/动画", bindings.last().getString("root_path").let { "/" + it.trim('/') })
+        val order = synchronized(requests) { requests.filter { it.startsWith("POST /v1/libraries") } }
+        assertEquals(listOf("POST /v1/libraries", "POST /v1/libraries/31/sources", "POST /v1/libraries/31/scan"), order.takeLast(3))
+        assertEquals(1, requests.count { it == "DELETE /v1/libraries/31" })
+    }
+
+    @Test
+    fun signingOutKeepsDownloadsAwayFromTheNextAccount() {
+        val (container, app) = openHome()
+        container.downloads.start(Movie("m0", "夜航星"), Resource(JSONObject("""{"id":"e1","size_bytes":${video.size}}""")))
+        compose.waitUntil(15_000) { compose.waitForIdle(); container.downloads.item("e1")?.completed == true }
+        app.logout()
+        compose.waitUntil(15_000) { compose.waitForIdle(); app.gate.value == Gate.Login }
+        assertTrue(container.downloads.items.value.isEmpty())
+        userId = 2
+        app.submitLogin("trinity", "secret-pass")
+        compose.waitUntil(15_000) { compose.waitForIdle(); app.gate.value is Gate.Ready }
+        assertTrue(container.downloads.items.value.isEmpty())
+        assertEquals(null, container.downloads.copy("e1"))
+        app.logout()
+        compose.waitUntil(15_000) { compose.waitForIdle(); app.gate.value == Gate.Login }
+        userId = 1
+        app.submitLogin("neo", "secret-pass")
+        compose.waitUntil(15_000) { compose.waitForIdle(); app.gate.value is Gate.Ready }
+        assertTrue(container.downloads.copy("e1") != null)
     }
 
     @Test

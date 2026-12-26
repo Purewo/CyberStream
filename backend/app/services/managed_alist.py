@@ -14,6 +14,7 @@ import urllib3.util.connection as urllib3_connection
 from flask import current_app
 
 from backend.app.providers.base import StorageProviderError
+from backend.app.storage.authorization import ManagedStorageSession
 
 
 logger = logging.getLogger(__name__)
@@ -213,7 +214,7 @@ class ManagedAListClient:
         if not self.token and not (self.username and self.password):
             raise ManagedAListError(f"Managed {self.RUNTIME_LABEL} credentials are not configured", code=40060)
 
-        self.session = session or requests.Session()
+        self.session = session or ManagedStorageSession()
         self.session.trust_env = False
         self.session.headers.update({
             "Accept": "application/json",
@@ -235,8 +236,10 @@ class ManagedAListClient:
         except ValueError as exc:
             raise ManagedAListError(f"Managed {self.RUNTIME_LABEL} {operation} returned invalid JSON") from exc
 
-        if response.status_code >= 400 or payload.get("code") != 200:
+        if not 200 <= response.status_code < 300 or payload.get("code") != 200:
             message = payload.get("message") or f"HTTP {response.status_code}"
+            if operation == "delete storage" and (response.status_code == 404 or payload.get("code") == 404):
+                raise ManagedAListError("Managed storage no longer exists", code=40462)
             raise ManagedAListError(
                 f"Managed {self.RUNTIME_LABEL} {operation} failed: {message}",
                 data=payload.get("data"),
@@ -299,6 +302,8 @@ class ManagedAListClient:
             timeout=self.timeout,
             verify=self.verify_ssl,
         )
+        if response.status_code == 404:
+            raise ManagedAListError("Managed storage no longer exists", code=40462)
         self._parse_response(response, "delete storage")
 
     def fs_other(self, path, method, data=None):
@@ -610,7 +615,7 @@ class ManagedOpenListClient(ManagedAListClient):
         except (requests.RequestException, ValueError) as exc:
             raise ManagedAListError(f"115 Cloud {operation} request failed") from exc
 
-        if response.status_code >= 400 or payload.get("state") != 1:
+        if not 200 <= response.status_code < 300 or payload.get("state") != 1:
             message = payload.get("message") or payload.get("error") or f"HTTP {response.status_code}"
             raise ManagedAListError(f"115 Cloud {operation} failed: {message}")
         return payload.get("data") or {}
@@ -1030,7 +1035,7 @@ class ManagedOpenListClient(ManagedAListClient):
         message = self._aliyundrive_error_message(payload, fallback)
         success_flag = payload.get("success") if isinstance(payload, dict) else None
         error_value = payload.get("error") if isinstance(payload, dict) else None
-        if response.status_code >= 400 or error_value or success_flag is False:
+        if not 200 <= response.status_code < 300 or error_value or success_flag is False:
             raise ManagedAListError(f"Aliyundrive {operation} failed: {message}")
         return self._unwrap_aliyundrive_payload(payload)
 
@@ -1086,7 +1091,7 @@ class ManagedOpenListClient(ManagedAListClient):
 
     def _get_aliyundrive_qr_status(self, qr_sid, auth_config):
         sid = str(qr_sid or "").strip()
-        if not sid:
+        if not re.fullmatch(r"[a-zA-Z0-9_=+.-]{1,256}", sid) or sid in {".", ".."}:
             raise ManagedAListError("Aliyundrive QR session is incomplete", code=40061)
         if auth_config["provider"] == "alistgo":
             public_api_root = auth_config["public_api_base_url"]
@@ -1439,7 +1444,7 @@ class ManagedOpenListClient(ManagedAListClient):
         except (requests.RequestException, ValueError) as exc:
             raise ManagedAListError(f"Baidu Netdisk {operation} request failed") from exc
 
-        if response.status_code >= 400 or payload.get("error"):
+        if not 200 <= response.status_code < 300 or payload.get("error"):
             message = self._baidunetdisk_error_message(payload, f"HTTP {response.status_code}")
             raise ManagedAListError(f"Baidu Netdisk {operation} failed: {message}")
         return payload if isinstance(payload, dict) else {}

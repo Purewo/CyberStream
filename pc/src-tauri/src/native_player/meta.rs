@@ -37,6 +37,38 @@ pub struct SeasonMeta {
     pub display_title: String,
     #[serde(default)]
     pub resource_ids: Vec<String>,
+    /// false = 该季资源还没取，切到该季时再向 webview 请求。
+    #[serde(default = "default_true")]
+    pub loaded: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// webview 按季补发的资源。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonResources {
+    #[serde(default)]
+    pub resource_ids: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<ResourceMeta>,
+}
+
+impl MovieMeta {
+    /// 并入按季取回的资源。已有条目保留不动，它们可能带有播放中刚绑定的字幕。
+    pub fn merge_season(&mut self, season: i32, data: SeasonResources) {
+        for resource in data.resources {
+            if !self.resources.iter().any(|r| r.id == resource.id) {
+                self.resources.push(resource);
+            }
+        }
+        if let Some(entry) = self.seasons.iter_mut().find(|s| s.season == season) {
+            entry.resource_ids = data.resource_ids;
+            entry.loaded = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -81,9 +113,11 @@ pub struct ResourceMeta {
     /// tracks mpv discovers from the container.
     #[serde(default)]
     pub subtitles: Vec<SubtitleMeta>,
-    /// 云端转码画质档位（仅 quarktv / uctv 资源命中）。前端拉过
-    /// streaming-qualities 后把 available 档位拍扁送来，每档一个绝对
-    /// stream-transcoded URL。空 = 不是云转码资源，HUD 不画清晰度菜单。
+    /// 后端标记支持云端转码（按字段判断，不按网盘名）。HUD 据此画清晰度菜单。
+    #[serde(default)]
+    pub cloud_transcode: bool,
+    /// 已获取的画质档位，每档一个绝对 stream-transcoded URL。启动时为空，
+    /// 用户第一次打开清晰度菜单时由 qualities.rs 获取，只在本次播放窗口内有效。
     #[serde(default)]
     pub qualities: Vec<QualityMeta>,
 }
@@ -99,11 +133,8 @@ pub struct QualityMeta {
     /// 展示名（LD / HD / FHD / 4K 等）；缺省时 UI 退到 resolution。
     #[serde(default)]
     pub label: Option<String>,
-    /// 该档位的绝对播放 URL（前端已拼好 apiBase origin）。
+    /// 该档位的绝对播放 URL（已拼好后端地址与播放票据）。
     pub url: String,
-    /// 是否后端默认档位，启动时优先选它起播。
-    #[serde(default)]
-    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

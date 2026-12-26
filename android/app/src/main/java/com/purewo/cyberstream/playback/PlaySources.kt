@@ -52,14 +52,22 @@ fun ResourceCatalog.withLocal(local: List<Resource>): ResourceCatalog {
     val groups = LinkedHashMap<Int, SeasonGroup>()
     seasons.forEach { groups[it.season] = it }
     missing.forEach { resource ->
+        // 所在的季尚未加载，编号已在目录中。
+        if (seasonOf(resource.id) != null) return@forEach
         val season = resource.season?.takeIf { it >= 0 } ?: return@forEach
         val group = groups[season] ?: SeasonGroup(season, Parsers.seasonTitle(season), null, emptyList(), null)
         groups[season] = group.copy(resourceIds = group.resourceIds + resource.id)
     }
-    return ResourceCatalog(resources + missing, groups.values.sortedBy { it.season })
+    return copy(resources = resources + missing, seasons = groups.values.sortedBy { it.season })
 }
 
-fun ResourceCatalog.only(ids: Set<String>) = ResourceCatalog(
+/** 离线时没有更多内容可取，未加载的季只留本地文件。 */
+fun ResourceCatalog.asLoaded() = copy(
+    seasons = seasons.map { group -> group.copy(resourceIds = group.resourceIds.filter { resource(it) != null }, loaded = true) }
+        .filter { it.resourceIds.isNotEmpty() },
+)
+
+fun ResourceCatalog.only(ids: Set<String>) = copy(
     resources.filter { it.id in ids },
     seasons.map { group -> group.copy(resourceIds = group.resourceIds.filter { it in ids }) }.filter { it.resourceIds.isNotEmpty() },
 )

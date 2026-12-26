@@ -12,6 +12,7 @@ from backend.app import create_app
 from backend.app.extensions import db
 from backend.app.models import (
     AuditLog,
+    HomepageSetting,
     Library,
     LibrarySource,
     MediaResource,
@@ -148,14 +149,15 @@ class UserManagementTests(unittest.TestCase):
         self.assertIn("Secure", set_cookie)
         self.assertIsNone(blocked_preflight.headers.get("Access-Control-Allow-Origin"))
 
-    def test_normal_user_is_read_only_and_admin_can_manage(self):
+    def test_normal_user_has_personal_storage_but_cannot_manage_the_system(self):
         app = self.create_enabled_app()
         client = app.test_client()
         self._user("admin", role=User.ROLE_ADMIN)
         self._user("viewer", role=User.ROLE_USER)
 
         self._login(client, "viewer")
-        self.assertEqual(403, client.get("/api/v1/storage/sources").status_code)
+        self.assertEqual([], client.get("/api/v1/storage/sources").get_json()["data"])
+        self.assertEqual(403, client.post("/api/v1/storage/sources", json={"type": "local"}).status_code)
         self.assertEqual(403, client.post("/api/v1/scan").status_code)
         self.assertEqual(200, client.get("/api/v1/movies").status_code)
 
@@ -505,6 +507,169 @@ class UserManagementTests(unittest.TestCase):
         self.assertIn("admin.user.create", actions)
         self.assertIn("auth.login", actions)
 
+    def test_catalog_requires_explicit_grants_even_for_public_movies(self):
+        from backend.app.services.user_access import build_user_visibility_preview
+        app = self.create_enabled_app()
+        admin = self._user("owner", User.ROLE_ADMIN)
+        viewer = self._user("viewer")
+        source = StorageSource(name="Private", type="local", owner_user_id=admin.id, config={})
+        db.session.add(source)
+        db.session.commit()
+        library = self._library("Private", source, "shared_1")
+        movie, resource = self._movie_with_resource("Secret", source, "shared_1/a.mkv")
+        other = MediaResource(movie_id=movie.id, source_id=source.id, path="sharedX1/b.mkv",
+                              filename="b.mkv", label="Private copy")
+        db.session.add_all([other, HomepageSetting(id=1, hero_movie_id=movie.id, sections=[
+            {"key": "private", "title": "Secret picks", "mode": "custom", "movie_ids": [movie.id]}
+        ])])
+        db.session.commit()
+        client = app.test_client()
+        self._login(client, "viewer")
+        self.assertEqual("no_libraries", build_user_visibility_preview(viewer)["default_scope"])
+        def check_empty():
+            for path, expected in [("movies", {"items": []}), ("libraries", []),
+                                   ("homepage", {"hero": {"mode": None, "movie": None}, "sections": []}),
+                                   ("recommendations", []), ("featured", [])]:
+                response = client.get("/api/v1/" + path)
+                self.assertEqual(200, response.status_code, path)
+                data = response.get_json()["data"]
+                if path == "movies":
+                    self.assertEqual([], data["items"])
+                else:
+                    self.assertEqual(expected, data, path)
+                self.assertNotIn(movie.id, response.get_data(as_text=True))
+            filters = client.get("/api/v1/filters").get_json()["data"]
+            for key in ("metadata_source_groups", "metadata_review_priorities", "metadata_issue_codes"):
+                self.assertFalse(any(item["count"] for item in filters[key]))
+            for path in [f"movies/{movie.id}", f"movies/{movie.id}/images/poster",
+                         f"movies/{movie.id}/images/backdrop", f"movies/{movie.id}/seasons/1/images/poster",
+                         f"libraries/{library.id}/movies", f"resources/{resource.id}/stream", "homepage/config"]:
+                self.assertEqual(403, client.get("/api/v1/" + path).status_code, path)
+        check_empty()
+        rule = UserLibraryRule(user_id=viewer.id, library_id=library.id, mode="allow")
+        db.session.add(rule)
+        db.session.commit()
+        self.assertEqual(200, client.get(f"/api/v1/movies/{movie.id}").status_code)
+        home = client.get("/api/v1/homepage")
+        self.assertEqual(200, home.status_code)
+        self.assertNotIn("Secret picks", home.get_data(as_text=True))
+        self.assertEqual(403, client.get(f"/api/v1/resources/{other.id}/stream").status_code)
+        resources = client.get(f"/api/v1/movies/{movie.id}/resources")
+        self.assertEqual(200, resources.status_code)
+        self.assertIn(resource.id, resources.get_data(as_text=True))
+        self.assertNotIn(other.id, resources.get_data(as_text=True))
+        library.is_enabled = False
+        db.session.commit()
+        check_empty()
+        library.is_enabled = True
+        rule.mode = "deny"
+        db.session.commit()
+        check_empty()
+        owner = app.test_client()
+        self._login(owner, "owner")
+        self.assertEqual(200, owner.get(f"/api/v1/movies/{movie.id}").status_code)
+
+    def test_personal_libraries_are_owned_and_shares_are_read_only_and_revocable(self):
+        app = self.create_enabled_app()
+        owner = self._user("admin-user", User.ROLE_ADMIN)
+        first = self._user("FirstUser")
+        second = self._user("SecondUser")
+        admin_client, first_client, second_client = [app.test_client() for _ in range(3)]
+        for client, user in ((admin_client, owner), (first_client, first), (second_client, second)):
+            self._login(client, user.username)
+
+        sources = [
+            StorageSource(name="Cloud A", owner_user_id=first.id, type="quarktv", config={"auth_state": "ready"}),
+            StorageSource(name="Cloud B", owner_user_id=second.id, type="quarktv", config={"auth_state": "ready"}),
+            StorageSource(name="Local", owner_user_id=first.id, type="local", config={"path": "/media"}),
+        ]
+        db.session.add_all(sources)
+        db.session.commit()
+        source_a, source_b, local = sources
+        movie, allowed = self._movie_with_resource("Shared Movie", source_a, "films_1/a.mkv")
+        other_same_movie = MediaResource(
+            movie_id=movie.id, source_id=source_b.id, path="films_1/b.mkv", filename="b.mkv",
+        )
+        same_source_other_folder = MediaResource(
+            movie_id=movie.id, source_id=source_a.id, path="filmsX1/c.mkv", filename="c.mkv",
+        )
+        db.session.add_all([other_same_movie, same_source_other_folder])
+        db.session.commit()
+
+        libraries = "/api/v1/libraries"
+        self.assertEqual([], second_client.get(libraries).get_json()["data"])
+        name = {"name": "Movies", "slug": "movies"}
+        self.assertEqual(400, first_client.post(libraries, json={**name, "owner_user_id": second.id}).status_code)
+        admin_created = admin_client.post(libraries, json=name)
+        self.assertEqual(201, admin_created.status_code)
+        self.assertIsNone(admin_created.get_json()["data"]["owner_user_id"])
+        created = first_client.post(libraries, json=name)
+        self.assertEqual(201, created.status_code, created.get_data(as_text=True))
+        library = created.get_json()["data"]
+        self.assertEqual(first.id, library["owner_user_id"])
+        self.assertEqual("Movies", library["name"])
+        self.assertEqual(201, second_client.post(libraries, json=name).status_code)
+        self.assertEqual(400, first_client.post(libraries, json=name).status_code)
+        library_url = f"{libraries}/{library['id']}"
+        bindings_url = f"{library_url}/sources"
+        movie_url = f"/api/v1/movies/{movie.id}"
+        self.assertEqual(403, second_client.get(library_url).status_code)
+        for source in (source_b, local):
+            response = first_client.post(bindings_url, json={"source_id": source.id, "root_path": "films_1"})
+            self.assertEqual(403, response.status_code)
+        for invalid in ("../private", "/films/%252e%252e/private", "//host/path", "C:\\private"):
+            response = first_client.post(bindings_url, json={"source_id": source_a.id, "root_path": invalid})
+            self.assertEqual(400, response.status_code, invalid)
+
+        bind = first_client.post(bindings_url, json={"source_id": source_a.id, "root_path": "/films_1/"})
+        self.assertEqual(201, bind.status_code, bind.get_data(as_text=True))
+        self.assertNotIn("config", bind.get_json()["data"]["source"])
+        binding_url = f"{bindings_url}/{bind.get_json()['data']['id']}"
+        self.assertEqual(200, first_client.patch(binding_url, json={"scan_order": 2}).status_code)
+        self.assertEqual(403, second_client.get(movie_url).status_code)
+        self.assertEqual(200, first_client.get(movie_url).status_code)
+        resources = first_client.get(f"{movie_url}/resources").get_data(as_text=True)
+        self.assertIn(allowed.id, resources)
+        self.assertNotIn(other_same_movie.id, resources)
+        self.assertNotIn(same_source_other_folder.id, resources)
+
+        share_url = f"{library_url}/shares"
+        self.assertEqual(201, first_client.post(share_url, json={"username": second.username}).status_code)
+        self.assertEqual(200, first_client.post(share_url, json={"user_id": second.id}).status_code)
+        self.assertEqual(200, second_client.get(movie_url).status_code)
+        self.assertEqual(200, second_client.get(f"{library_url}/movies").status_code)
+        self.assertEqual(403, second_client.patch(library_url, json={"name": "Foreign"}).status_code)
+        self.assertEqual(403, second_client.delete(library_url).status_code)
+        self.assertEqual(403, second_client.delete(binding_url).status_code)
+        self.assertEqual(403, second_client.get(bindings_url).status_code)
+        self.assertEqual(403, second_client.get(share_url).status_code)
+        self.assertEqual(403, second_client.post(f"{library_url}/scan").status_code)
+        self.assertEqual(403, second_client.get("/api/v1/admin/users").status_code)
+
+        ticket = second_client.post("/api/v1/auth/playback-ticket").get_json()["data"]["ticket"]
+        progress = {"resource_id": allowed.id, "position_sec": 15, "total_duration": 60}
+        self.assertEqual(401, first_client.get(f"/api/v1/resources/{allowed.id}/streaming-qualities?ticket=invalid").status_code)
+        self.assertEqual(200, first_client.post(f"/api/v1/user/history?ticket={ticket}", json=progress).status_code)
+        self.assertEqual([], first_client.get("/api/v1/user/history").get_json()["data"]["items"])
+        self.assertEqual(1, len(second_client.get("/api/v1/user/history").get_json()["data"]["items"]))
+        self.assertEqual(200, first_client.delete(f"{share_url}/{second.id}").status_code)
+        self.assertEqual(403, second_client.get(movie_url).status_code)
+        self.assertEqual(403, first_client.post(f"/api/v1/user/history?ticket={ticket}", json=progress).status_code)
+        self.assertEqual(403, first_client.get(f"/api/v1/resources/{allowed.id}/streaming-qualities?ticket={ticket}").status_code)
+
+        source_a.owner_user_id = second.id
+        db.session.commit()
+        self.assertEqual(403, first_client.post(f"{library_url}/scan").status_code)
+        self.assertEqual(403, first_client.get(movie_url).status_code)
+        source_a.owner_user_id = first.id
+        db.session.commit()
+        self.assertEqual(200, first_client.patch(library_url, json={"is_enabled": False}).status_code)
+        self.assertEqual(200, first_client.get(library_url).status_code)
+        self.assertEqual(403, first_client.get(movie_url).status_code)
+        self.assertEqual(200, first_client.delete(library_url).status_code)
+        self.assertEqual(403, first_client.get(library_url).status_code)
+        self.assertEqual(200, admin_client.get("/api/v1/admin/users").status_code)
+
     def test_library_rules_filter_catalog_and_block_direct_playback(self):
         app = self.create_enabled_app()
         client = app.test_client()
@@ -694,6 +859,10 @@ class UserManagementTests(unittest.TestCase):
         db.session.add(source)
         db.session.commit()
         _movie, resource = self._movie_with_resource("Shared", source, "shared.mkv")
+        library = self._library("Shared", source, "/")
+        for user in User.query.all():
+            db.session.add(UserLibraryRule(user_id=user.id, library_id=library.id, mode="allow"))
+        db.session.commit()
 
         self._login(client, "alice")
         self.assertEqual(200, client.post("/api/v1/user/history", json={
@@ -726,6 +895,10 @@ class UserManagementTests(unittest.TestCase):
         db.session.add(source)
         db.session.commit()
         _movie, resource = self._movie_with_resource("Subtitle", source, "subtitle.mkv")
+        library = self._library("Shared", source, "/")
+        for user in User.query.all():
+            db.session.add(UserLibraryRule(user_id=user.id, library_id=library.id, mode="allow"))
+        db.session.commit()
 
         self._login(client, "alice")
         response = client.patch(f"/api/v1/resources/{resource.id}/subtitle-settings", json={"offset": 120})

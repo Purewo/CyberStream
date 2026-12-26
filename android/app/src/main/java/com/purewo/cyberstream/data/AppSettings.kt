@@ -21,6 +21,8 @@ data class SettingsState(
     val apiBase: String = ServerAddress.DEFAULT,
     val skinId: String = "",
     val deviceId: String = "",
+    /** 最近使用的下载归属，离线启动时据此显示下载。旧版本没有记录，为 null。 */
+    val downloadOwner: String? = null,
 )
 
 /** 偏好持久化到 DataStore，内存快照供网络层同步读取。 */
@@ -35,6 +37,7 @@ class AppSettings(private val context: Context) {
             apiBase = stored[API_BASE]?.let { runCatching { ServerAddress.normalize(it) }.getOrNull() } ?: ServerAddress.DEFAULT,
             skinId = stored[SKIN].orEmpty(),
             deviceId = deviceId,
+            downloadOwner = stored[DOWNLOAD_OWNER],
         )
     }
 
@@ -48,6 +51,11 @@ class AppSettings(private val context: Context) {
         save(SKIN, id)
     }
 
+    suspend fun setDownloadOwner(value: String) {
+        mutableState.value = mutableState.value.copy(downloadOwner = value)
+        save(DOWNLOAD_OWNER, value)
+    }
+
     private suspend fun save(key: Preferences.Key<String>, value: String) {
         context.settingsStore.edit { it[key] = value }
     }
@@ -56,5 +64,6 @@ class AppSettings(private val context: Context) {
         val API_BASE = stringPreferencesKey("api_base")
         val SKIN = stringPreferencesKey("skin")
         val DEVICE_ID = stringPreferencesKey("device_id")
+        val DOWNLOAD_OWNER = stringPreferencesKey("download_owner")
     }
 }

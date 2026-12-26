@@ -49,7 +49,8 @@ class PlaybackSessionFactory(private val urls: BackendUrls) {
         val initial = catalog.resource(options.resourceId) ?: catalog.resources.first()
         val seasons = JSONArray()
         catalog.seasons.forEach {
-            seasons.put(jsonOf("season" to it.season, "displayTitle" to it.displayTitle, "resourceIds" to JSONArray(it.resourceIds)))
+            seasons.put(jsonOf("season" to it.season, "displayTitle" to it.displayTitle, "resourceIds" to JSONArray(it.resourceIds),
+                "loaded" to if (it.loaded) null else false, "episodeCount" to it.episodeCount))
         }
         return jsonOf(
             "version" to 2,

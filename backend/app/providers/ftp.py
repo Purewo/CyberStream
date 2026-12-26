@@ -132,6 +132,20 @@ class FTPProvider(StorageProvider):
         finally:
             self._close(ftp)
 
+    def file_exists(self, relative_path):
+        ftp = self._connect()
+        try:
+            ftp.voidcmd('TYPE I')
+            return ftp.size(self._remote_path(relative_path)) is not None
+        except FileNotFoundError:
+            return False
+        except ftplib.error_perm as error:
+            if str(error).startswith('550 '):
+                return False
+            raise
+        finally:
+            self._close(ftp)
+
     def health_check(self, relative_path=''):
         path = self._clean_relative_path(relative_path)
         try:

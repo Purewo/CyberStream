@@ -6,6 +6,7 @@ import com.purewo.cyberstream.data.Movie
 import com.purewo.cyberstream.data.PlayOptions
 import com.purewo.cyberstream.data.PlaybackTickets
 import com.purewo.cyberstream.data.Resource
+import com.purewo.cyberstream.data.SeasonServer
 import com.purewo.cyberstream.data.objects
 import com.purewo.cyberstream.download.DownloadItem
 import com.purewo.cyberstream.download.LocalCopy
@@ -154,6 +155,49 @@ class PlaybackCoordinatorTest {
         localIds += "r1"
         coordinator.play(movie, PlayOptions("r1"))
         assertEquals(1, launched.size)
+    }
+
+    private val show = SeasonServer(mapOf(1 to listOf("a1", "a2"), 2 to listOf("b1", "b2")))
+    private fun ids(session: JSONObject) = resources(session).map { it.getString("id") }
+    private fun sessionId() = launched.last().getString("sessionId")
+
+    @Test
+    fun onlyThePlayedSeasonIsRequestedAndOthersLoadOnDemand() = runBlocking {
+        server.dispatcher = show
+        coordinator.play(movie.copy(targetSeason = 2), PlayOptions("b2", 90.0))
+        assertEquals(listOf("/movies/m1/resources?season=2"), show.requests)
+        assertEquals(listOf("b1", "b2"), ids(launched.single()))
+        assertEquals("b2", launched.single().getString("initialResourceId"))
+        assertEquals(90_000L, launched.single().getLong("startTimeMs"))
+        val seasons = launched.single().getJSONObject("movie").getJSONArray("seasons").objects()
+        assertEquals(listOf(false, true), seasons.map { it.optBoolean("loaded", true) })
+
+        // 失败不影响已有内容，再次请求即可恢复。
+        show.failing = true
+        assertEquals(null, SeasonLoader.load(sessionId(), 1))
+        show.failing = false
+        assertEquals(listOf("a1", "a2", "b1", "b2"), ids(requireNotNull(SeasonLoader.load(sessionId(), 1))))
+        assertEquals(null, SeasonLoader.load("other", 1))
+
+        // 在后加载的季里票据失效，仍从原来的分集继续。
+        coordinator.onResult(result(42_000, authExpired = true, resource = "a2"))
+        assertEquals("a2", launched.last().getString("initialResourceId"))
+        assertEquals(42_000L, launched.last().getLong("startTimeMs"))
+        val last = sessionId()
+        coordinator.onResult(result(50_000, resource = "a2"))
+        val sent = show.requests.size
+        assertEquals(null, SeasonLoader.load(last, 1))
+        assertEquals(sent, show.requests.size)
+    }
+
+    @Test
+    fun downloadedEpisodeOfAnUnloadedSeasonStaysAvailable() = runBlocking {
+        server.dispatcher = show
+        localIds += "b1"
+        coordinator.play(movie.copy(targetSeason = 1), PlayOptions("a1"))
+        assertEquals(listOf("a1", "a2", "b1"), ids(launched.single()))
+        assertTrue(resources(launched.single()).none { it.has("localOnly") })
+        assertEquals(listOf("a1", "a2", "b1", "b2"), ids(requireNotNull(SeasonLoader.load(sessionId(), 2))))
     }
 
     @Test

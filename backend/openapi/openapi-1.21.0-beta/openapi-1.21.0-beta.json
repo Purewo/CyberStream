@@ -1797,6 +1797,112 @@
         }
       }
     },
+    "/api/v1/libraries/{id}/shares": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {"type": "integer"}
+        }
+      ],
+      "get": {
+        "summary": "List a personal library's read-only shares",
+        "operationId": "listLibraryShares",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": ["Libraries"],
+        "security": [{"cookieAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Shares for the current owner's library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {"$ref": "#/components/schemas/ApiResponse"},
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "properties": {
+                            "items": {"type": "array", "items": {"$ref": "#/components/schemas/LibraryShare"}}
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {"description": "Authentication required"},
+          "403": {"description": "Personal library ownership required"}
+        }
+      },
+      "post": {
+        "summary": "Share a personal library with one account",
+        "operationId": "shareLibrary",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": ["Libraries"],
+        "security": [{"cookieAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {"username": {"type": "string"}},
+                    "required": ["username"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {"user_id": {"type": "integer"}},
+                    "required": ["user_id"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The share already exists",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryShareResponse"}}}
+          },
+          "201": {
+            "description": "The share was created",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LibraryShareResponse"}}}
+          },
+          "400": {"description": "Invalid account identifier"},
+          "401": {"description": "Authentication required"},
+          "403": {"description": "Personal library ownership required"},
+          "404": {"description": "Account not eligible"}
+        }
+      }
+    },
+    "/api/v1/libraries/{id}/shares/{user_id}": {
+      "delete": {
+        "summary": "Revoke an account's personal library share",
+        "operationId": "revokeLibraryShare",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": ["Libraries"],
+        "security": [{"cookieAuth": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+          {"name": "user_id", "in": "path", "required": true, "schema": {"type": "integer"}}
+        ],
+        "responses": {
+          "200": {"description": "The account no longer has the share"},
+          "401": {"description": "Authentication required"},
+          "403": {"description": "Personal library ownership required"}
+        }
+      }
+    },
     "/api/v1/libraries/{id}/sources": {
       "get": {
         "summary": "✅ [验证通过] 获取资源库来源绑定列表",
@@ -3620,6 +3726,298 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MovieSimpleListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/path-migrate": {
+      "post": {
+        "operationId": "migrate_resource_path",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": [
+          "Resources"
+        ],
+        "summary": "Migrate an existing resource path",
+        "description": "Update the source, path and derived filename in place. Both locations must be manageable by the caller and have the same library membership. The resource ID and related records are retained.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "resource_id",
+                  "new_path"
+                ],
+                "properties": {
+                  "resource_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "new_path": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Provider-relative path inside an authorized directory.",
+                    "minLength": 1
+                  },
+                  "storage_source_id": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1,
+                    "description": "Optional destination source ID. Defaults to the original source."
+                  },
+                  "check_exists": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Migration result. Batch item failures appear in the response data.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Migration permission denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource or source is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Migration conflicts with the current catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Target file missing or could not be verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Resource migration database unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/resources/path-prefix-migrate": {
+      "post": {
+        "operationId": "migrate_resource_path_prefix",
+        "x-lifecycle-status": "implemented_unverified",
+        "tags": [
+          "Resources"
+        ],
+        "summary": "Migrate resource paths under a directory prefix",
+        "description": "Keep each matched relative suffix. Preview by default. A committed request updates eligible rows in one transaction and reports per-row failures. Original and destination sources must have the same owner.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "old_storage_source_id",
+                  "old_prefix",
+                  "new_prefix"
+                ],
+                "properties": {
+                  "old_storage_source_id": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1
+                  },
+                  "old_prefix": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Provider-relative path inside an authorized directory.",
+                    "example": "Incoming"
+                  },
+                  "new_prefix": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Provider-relative path inside an authorized directory.",
+                    "example": "Library/Films"
+                  },
+                  "storage_source_id": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1,
+                    "description": "Optional destination source ID. Defaults to the original source."
+                  },
+                  "check_exists": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Migration result. Batch item failures appear in the response data.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Migration permission denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource or source is unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Migration conflicts with the current catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Target file missing or could not be verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Resource migration database unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationError"
                 }
               }
             }
@@ -6014,6 +6412,15 @@
         "summary": "上报播放进度",
         "description": "上报播放进度心跳。使用独立音频实时转码时，该接口也是后端 watchdog 的保活信号；超过音频转码响应头 X-Cyber-History-Timeout 指定时间未提交对应 resource_id 的进度时，后端会停止转码。",
         "operationId": "reportProgress",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "query",
+            "required": false,
+            "description": "Personal playback ticket. When supplied, only the ticket owner's history can be updated for an accessible resource.",
+            "schema": { "type": "string" }
+          }
+        ],
         "tags": [
           "User"
         ],
@@ -7493,6 +7900,68 @@
           "403": {"description": "站点策略或跨站请求校验拒绝复制。"},
           "404": {"description": "当前账号没有已签发的密钥。"},
           "409": {"description": "个人 MCP 已停用，或现有密钥不可恢复。不可恢复时须由用户主动重新生成。"}
+        }
+      }
+    },
+    "/api/v1/mcp/me/token/scopes": {
+      "get": {
+        "summary": "读取本人现有 MCP 密钥的权限",
+        "operationId": "mcpGetPersonalTokenScopes",
+        "tags": ["MCP"],
+        "security": [{"cookieAuth": []}],
+        "description": "仅接受本人账号会话。返回可编辑权限、版本和掩码状态，禁止缓存。",
+        "responses": {
+          "200": {"$ref": "#/components/responses/McpTokenScopes"},
+          "401": {"description": "需要本人账号会话"},
+          "403": {"description": "全站策略或来源校验拒绝"},
+          "404": {"description": "本人没有已签发的密钥"}
+        }
+      },
+      "patch": {
+        "summary": "保存本人现有 MCP 密钥权限",
+        "operationId": "mcpUpdatePersonalTokenScopes",
+        "tags": ["MCP"],
+        "security": [{"cookieAuth": []}],
+        "description": "保留原密钥和已初始化的 MCP 会话。仅替换当前可编辑权限。新增保险库权限前须解锁。",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {"type": "string"},
+            "description": "请求来自可信的 Web 或 PC Origin"
+          },
+          {
+            "name": "X-Cyber-MCP-Scopes",
+            "in": "header",
+            "required": true,
+            "schema": {"type": "string", "enum": ["1"]}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["revision", "scopes"],
+                "properties": {
+                  "revision": {"type": "string", "description": "读取接口返回的版本"},
+                  "scopes": {"$ref": "#/components/schemas/McpScopeList"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {"$ref": "#/components/responses/McpTokenScopes"},
+          "400": {"description": "权限列表、版本或其他参数格式无效"},
+          "401": {"description": "需要本人账号会话"},
+          "403": {"description": "来源、请求头、权限、全站策略或保险库校验拒绝"},
+          "404": {"description": "本人没有已签发的密钥"},
+          "409": {"description": "权限版本失效（40983）。重新读取后确认保存"},
+          "423": {"description": "保险库锁定"}
         }
       }
     },
@@ -10559,6 +11028,37 @@
       }
     },
     "responses": {
+      "McpTokenScopes": {
+        "description": "本人现有密钥的权限、版本及掩码状态",
+        "headers": {
+          "Cache-Control": {"schema": {"type": "string", "enum": ["no-store"]}}
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref": "#/components/schemas/ApiResponse"},
+                {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": ["scopes", "available_scopes", "revision", "personal_status"],
+                      "properties": {
+                        "scopes": {"$ref": "#/components/schemas/McpScopeList"},
+                        "available_scopes": {"$ref": "#/components/schemas/McpScopeList"},
+                        "revision": {"type": "string"},
+                        "personal_status": {"$ref": "#/components/schemas/McpPersonalSettings"}
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
       "McpTransportUnauthorized": {
         "description": "缺少有效的 MCP Bearer 凭据。",
         "headers": {
@@ -10599,6 +11099,191 @@
       }
     },
     "schemas": {
+      "ResourcePathMigrationItem": {
+        "type": "object",
+        "required": [
+          "resource_id",
+          "old_storage_source_id",
+          "old_path",
+          "storage_source_id",
+          "new_path",
+          "status",
+          "reason"
+        ],
+        "properties": {
+          "resource_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "old_storage_source_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "old_path": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Provider-relative path inside an authorized directory.",
+            "nullable": true
+          },
+          "storage_source_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "nullable": true
+          },
+          "new_path": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Provider-relative path inside an authorized directory.",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "planned",
+              "migrated",
+              "skipped",
+              "failed"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "Machine-readable reason such as already_at_destination, path_conflict, library_membership_change, file_not_found, file_check_failed or concurrent_change."
+          }
+        }
+      },
+      "ResourcePathMigrationResult": {
+        "type": "object",
+        "required": [
+          "dry_run",
+          "check_exists",
+          "matched",
+          "migratable",
+          "succeeded",
+          "failed",
+          "skipped",
+          "items"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "check_exists": {
+            "type": "boolean"
+          },
+          "matched": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "migratable": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "succeeded": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResourcePathMigrationItem"
+            }
+          }
+        }
+      },
+      "ResourcePathMigrationResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ResourcePathMigrationResult"
+          }
+        }
+      },
+      "ResourcePathMigrationError": {
+        "type": "object",
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "dry_run": {
+                "type": "boolean"
+              },
+              "check_exists": {
+                "type": "boolean"
+              },
+              "matched": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "migratable": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "succeeded": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "skipped": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ResourcePathMigrationItem"
+                }
+              }
+            }
+          }
+        }
+      },
       "MissingEpisodesResponse": {
         "type": "object",
         "required": [
@@ -11048,6 +11733,7 @@
             "subtitle_access",
             "private_favorites",
             "resource_cleanup",
+            "resource_path_migrate",
             "library_manage",
             "user_manage"
           ]
@@ -11059,6 +11745,10 @@
           "token_copy_supported": {
             "type": "boolean",
             "description": "当前账号模式支持显式复制。"
+          },
+          "token_scope_edit_supported": {
+            "type": "boolean",
+            "description": "当前账号模式提供权限读取和原地保存接口。"
           },
           "scope_version": {
             "type": "integer",
@@ -11139,6 +11829,7 @@
         "required": [
           "scope_version",
           "token_copy_supported",
+          "token_scope_edit_supported",
           "available_scopes",
           "enabled",
           "token",
@@ -14827,6 +15518,11 @@
       "Library": {
         "type": "object",
         "properties": {
+          "owner_user_id": {
+            "type": "integer",
+            "nullable": true,
+            "description": "The owning account for a personal library. Legacy libraries have no owner."
+          },
           "id": {
             "oneOf": [
               {
@@ -14922,6 +15618,25 @@
             }
           }
         }
+      },
+      "LibraryShare": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer"},
+          "library_id": {"type": "integer"},
+          "user_id": {"type": "integer"},
+          "username": {"type": "string"},
+          "display_name": {"type": "string", "nullable": true},
+          "permission": {"type": "string", "enum": ["read"]},
+          "created_at": {"type": "string"}
+        },
+        "required": ["id", "library_id", "user_id", "username", "permission", "created_at"]
+      },
+      "LibraryShareResponse": {
+        "allOf": [
+          {"$ref": "#/components/schemas/ApiResponse"},
+          {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/LibraryShare"}}}
+        ]
       },
       "LibrarySourceBinding": {
         "type": "object",
@@ -22529,6 +23244,7 @@
           "default_scope": {
             "type": "string",
             "enum": [
+              "no_libraries",
               "all_libraries",
               "allow_libraries",
               "disabled_user"

@@ -31,7 +31,7 @@ X-Cyber-API-Token: <token>
 
 启用 `CYBER_USER_MANAGEMENT_ENABLED=true` 后，网页端使用 `POST /api/v1/auth/login` 写入 HttpOnly cookie；当 `CYBER_AUTH_ENABLED=true` 且已配置 `CYBER_API_TOKEN` 时，该 token 仍作为管理员后门。显式关闭 `CYBER_AUTH_ENABLED` 后，残留 token 不再授予管理员权限。普通用户只允许读取可见影视、播放、维护自己的观看历史和字幕样式。
 
-当前公网托管试点 `https://cyberstream.gameuniverse.top:40160` 已启用用户管理。前端启动时应先请求 `GET /api/v1/auth/me`，所有请求带 `credentials: "include"`；匿名访问目录、存储管理、播放流等受保护接口会返回 `401`。
+当前公网托管试点 `https://cyberstream.example` 已启用用户管理。前端启动时应先请求 `GET /api/v1/auth/me`，所有请求带 `credentials: "include"`；匿名访问目录、存储管理、播放流等受保护接口会返回 `401`。
 
 前端平滑接入方案见：`docs/FRONTEND_USER_MANAGEMENT_INTEGRATION.md`。
 

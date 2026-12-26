@@ -1,5 +1,5 @@
 import { getApiBase } from '../platform';
-import { fetchApi } from './core';
+import { fetchApi, fetchApiRaw } from './core';
 import { invalidateTicket } from './playbackTicket';
 
 /**
@@ -80,6 +80,16 @@ export const authService = {
     } catch {
       return { ok: false, status: 0, msg: '网络连接异常' };
     }
+  },
+
+  changePassword: async (current: string, next: string) => {
+    const result = await fetchApiRaw<AuthStatus>('/v1/user/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    });
+    if (result.ok) invalidateTicket();
+    return result;
   },
 
   logout: async (): Promise<boolean> => {

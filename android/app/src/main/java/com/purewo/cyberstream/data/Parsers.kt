@@ -133,6 +133,8 @@ object Parsers {
             description = json.text("description"),
             movieCount = json.int("movie_count"),
             isVirtual = json.flag("is_virtual") == true,
+            ownerId = json.number("owner_user_id")?.toLong(),
+            manageable = json.flag("can_manage"),
         )
     }
 
@@ -154,21 +156,27 @@ object Parsers {
             .filter { it.id.isNotEmpty() && (it.sizeBytes == null || it.sizeBytes >= MIN_RESOURCE_BYTES) }
             .distinctBy { it.id }
         val available = resources.mapTo(HashSet()) { it.id }
+        // 旧后端会忽略季参数并返回全部内容，此时没有 selected_season。
+        val selected = json.obj("summary")?.int("selected_season")
         val indexed = json.obj("groups")?.array("seasons").objects().mapNotNull { group ->
             val season = group.int("season")?.takeIf { it >= 0 } ?: return@mapNotNull null
+            val loaded = selected == null || season == selected
             SeasonGroup(
                 season = season,
                 displayTitle = group.text("display_title") ?: seasonTitle(season),
                 overview = group.text("overview"),
-                resourceIds = group.array("resource_ids").strings().filter { it in available },
+                resourceIds = group.array("resource_ids").strings().filter { !loaded || it in available },
                 userData = userData(group.obj("user_data")),
-            ).takeIf { it.resourceIds.isNotEmpty() }
+                loaded = loaded,
+                episodeCount = group.int("playback_source_count"),
+            )
         }.distinctBy { it.season }
-        val seasons = indexed.ifEmpty {
+        val (listed, empty) = indexed.partition { it.resourceIds.isNotEmpty() }
+        val seasons = listed.ifEmpty {
             resources.filter { (it.season ?: -1) >= 0 }.groupBy { it.season!! }.toSortedMap()
                 .map { (season, items) -> SeasonGroup(season, seasonTitle(season), null, items.map { it.id }, null) }
         }
-        return ResourceCatalog(resources, seasons)
+        return ResourceCatalog(resources, seasons, empty.mapTo(HashSet()) { it.season })
     }
 
     fun seasonTitle(season: Int) = if (season == 0) "特别篇" else "第 $season 季"

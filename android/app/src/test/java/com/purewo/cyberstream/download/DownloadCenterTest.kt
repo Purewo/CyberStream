@@ -227,4 +227,26 @@ class DownloadCenterTest {
         assertTrue(center.await { it.status == DownloadStatus.Failed }.note!!.contains("其他服务器"))
         assertTrue(origin.requests.isEmpty())
     }
+
+    @Test
+    fun accountsKeepSeparateCopiesAndLegacyDownloadsAreAdoptedOnce() {
+        val center = center().also { it.open() }
+        center.start(movie, resource())
+        center.await { it.completed }
+        // 直接登录另一个账号时，旧版本的下载不能归它。
+        center.use("nas#2")
+        assertTrue(center.items.value.isEmpty())
+        center.use(null)
+        center.use("nas#1", adoptLegacy = true)
+        assertTrue(center.copy("r1") != null)
+        center.use("nas#2", adoptLegacy = true)
+        assertTrue(center.items.value.isEmpty())
+        // 同一片源可以各存一份，删除互不影响。
+        center.start(movie, resource())
+        center.await { it.completed }
+        center.delete("r1")
+        center.use("nas#1")
+        assertTrue(center.copy("r1") != null)
+        assertTrue(center().items.value.isEmpty())
+    }
 }
